@@ -987,6 +987,64 @@ class CustomAllreduce:
             offsets,
         )
 
+        if self._is_gfx1250:
+            ipc_init = os.environ.get("AITER_GFX1250_IPC_INIT", "")
+            if ipc_init:
+                for name in ipc_init.split(","):
+                    name = name.strip()
+                    if name == "ll128":
+                        self._init_ll128_ipc()
+                    elif name == "ll_poc":
+                        self._init_ll_poc_ipc()
+                    elif name == "ll_2shot":
+                        self._init_ll_2shot_ipc()
+                    elif name == "cas":
+                        self._init_cas_flags_ipc()
+            else:
+                self._init_ll128_ipc()
+                self._init_ll_2shot_ipc()
+                self._init_cas_flags_ipc()
+
+    def _init_ll128_ipc(self):
+        """Allocate LL128 scratch and exchange IPC handles across ranks."""
+        scratch_ptr = ops.alloc_ll128_scratch_gfx1250(self._ptr)
+        handles, offsets = self._pool._broadcast_ipc(scratch_ptr)
+        ops.init_ll128_peers_ipc_gfx1250(
+            self._ptr,
+            [h.data_ptr() for h in handles],
+            offsets,
+        )
+
+    def _init_cas_flags_ipc(self):
+        """Allocate CAS flag buffer and exchange IPC handles across ranks."""
+        flags_ptr = ops.alloc_cas_flags_gfx1250(self._ptr)
+        handles, offsets = self._pool._broadcast_ipc(flags_ptr)
+        ops.init_cas_peers_ipc_gfx1250(
+            self._ptr,
+            [h.data_ptr() for h in handles],
+            offsets,
+        )
+
+    def _init_ll_poc_ipc(self):
+        """Allocate LL 1-shot POC scratch and exchange IPC handles across ranks."""
+        scratch_ptr = ops.alloc_ll_poc_scratch_gfx1250(self._ptr)
+        handles, offsets = self._pool._broadcast_ipc(scratch_ptr)
+        ops.init_ll_poc_peers_ipc_gfx1250(
+            self._ptr,
+            [h.data_ptr() for h in handles],
+            offsets,
+        )
+
+    def _init_ll_2shot_ipc(self):
+        """Allocate LL 2-shot scratch and exchange IPC handles across ranks."""
+        scratch_ptr = ops.alloc_ll_2shot_scratch_gfx1250(self._ptr)
+        handles, offsets = self._pool._broadcast_ipc(scratch_ptr)
+        ops.init_ll_2shot_peers_ipc_gfx1250(
+            self._ptr,
+            [h.data_ptr() for h in handles],
+            offsets,
+        )
+
     @contextmanager
     def capture(self):
         """

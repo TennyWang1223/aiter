@@ -25,6 +25,60 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("_fa"), py::arg("inp"), py::arg("out"),
           py::arg("use_new"), py::arg("open_fp8_quant"),
           py::arg("reg_inp_ptr"), py::arg("reg_inp_bytes"));
+    m.def("alloc_ll128_scratch", &aiter::alloc_ll128_scratch,
+          py::arg("_fa"));
+    m.def("init_ll128_peers", &aiter::init_ll128_peers,
+          py::arg("_fa"), py::arg("all_ptrs"));
+    m.def("init_ll128_peers_ipc", &aiter::init_ll128_peers_ipc,
+          py::arg("_fa"), py::arg("ipc_handle_ptrs"), py::arg("offsets"));
+    m.def("all_reduce_ll128", &aiter::all_reduce_ll128,
+          py::arg("_fa"), py::arg("inp"), py::arg("out"));
+    m.def("all_reduce_ll128v_8lane", &aiter::all_reduce_ll128v_8lane,
+          py::arg("_fa"), py::arg("inp"), py::arg("out"));
+    m.def("all_reduce_ll128v_16lane_pair", &aiter::all_reduce_ll128v_16lane_pair,
+          py::arg("_fa"), py::arg("inp"), py::arg("out"),
+          py::arg("threads_per_block") = 1024);
+    m.def("all_reduce_ll128v_16lane_pair_unroll",
+          &aiter::all_reduce_ll128v_16lane_pair_unroll,
+          py::arg("_fa"), py::arg("inp"), py::arg("out"),
+          py::arg("threads_per_block") = 1024,
+          py::arg("unroll_factor") = 2);
+    m.def("alloc_cas_flags", &aiter::alloc_cas_flags,
+          py::arg("_fa"));
+    m.def("init_cas_peers", &aiter::init_cas_peers,
+          py::arg("_fa"), py::arg("all_ptrs"));
+    m.def("init_cas_peers_ipc", &aiter::init_cas_peers_ipc,
+          py::arg("_fa"), py::arg("ipc_handle_ptrs"), py::arg("offsets"));
+    m.def("all_reduce_cas_2shot", &aiter::all_reduce_cas_2shot,
+          py::arg("_fa"), py::arg("inp"), py::arg("out"),
+          py::arg("reg_inp_ptr"), py::arg("reg_inp_bytes"),
+          py::arg("threads_per_block") = 256,
+          py::arg("unroll_factor") = 4);
+    m.def("alloc_ll_2shot_scratch", &aiter::alloc_ll_2shot_scratch,
+          py::arg("_fa"));
+    m.def("init_ll_2shot_peers", &aiter::init_ll_2shot_peers,
+          py::arg("_fa"), py::arg("all_ptrs"));
+    m.def("init_ll_2shot_peers_ipc", &aiter::init_ll_2shot_peers_ipc,
+          py::arg("_fa"), py::arg("ipc_handle_ptrs"), py::arg("offsets"));
+    m.def("alloc_ll_poc_scratch", &aiter::alloc_ll_poc_scratch,
+          py::arg("_fa"));
+    m.def("init_ll_poc_peers_ipc", &aiter::init_ll_poc_peers_ipc,
+          py::arg("_fa"), py::arg("ipc_handle_ptrs"), py::arg("offsets"));
+    m.def("all_reduce_ll", &aiter::all_reduce_ll,
+          py::arg("_fa"), py::arg("inp"), py::arg("out"),
+          py::arg("threads_per_block") = 256);
+    m.def("all_reduce_ll_2shot", &aiter::all_reduce_ll_2shot,
+          py::arg("_fa"), py::arg("inp"), py::arg("out"),
+          py::arg("threads_per_block") = 256);
+    m.def("all_reduce_ll128v_16lane_pair_2shot",
+          &aiter::all_reduce_ll128v_16lane_pair_2shot,
+          py::arg("_fa"), py::arg("inp"), py::arg("out"),
+          py::arg("threads_per_block") = 1024);
+    m.def("all_reduce_ll128v_16lane_pair_2shot_unroll",
+          &aiter::all_reduce_ll128v_16lane_pair_2shot_unroll,
+          py::arg("_fa"), py::arg("inp"), py::arg("out"),
+          py::arg("threads_per_block") = 1024,
+          py::arg("unroll_factor") = 2);
     m.def("reduce_scatter", &aiter::reduce_scatter,
           py::arg("_fa"), py::arg("inp"), py::arg("out"),
           py::arg("m"), py::arg("n"), py::arg("k"),

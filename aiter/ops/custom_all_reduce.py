@@ -298,6 +298,142 @@ def p2p_bw_test_gfx1250(
 ) -> None: ...
 
 
+@compile_ops(GFX1250_MD_NAME, fc_name="alloc_ll128_scratch", develop=True)
+def alloc_ll128_scratch_gfx1250(_fa: int) -> int: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="init_ll128_peers", develop=True)
+def init_ll128_peers_gfx1250(_fa: int, all_ptrs: list[int]) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="init_ll128_peers_ipc", develop=True)
+def init_ll128_peers_ipc_gfx1250(
+    _fa: int, ipc_handle_ptrs: list[int], offsets: list[int]
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_ll128", develop=True)
+def all_reduce_ll128_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_ll128v_8lane", develop=True)
+def all_reduce_ll128v_8lane_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_ll128v_16lane_pair", develop=True)
+def all_reduce_ll128v_16lane_pair_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 1024,
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_ll128v_16lane_pair_unroll", develop=True)
+def all_reduce_ll128v_16lane_pair_unroll_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 1024,
+    unroll_factor: int = 2,
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="alloc_cas_flags", develop=True)
+def alloc_cas_flags_gfx1250(_fa: int) -> int: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="init_cas_peers", develop=True)
+def init_cas_peers_gfx1250(_fa: int, all_ptrs: list[int]) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="init_cas_peers_ipc", develop=True)
+def init_cas_peers_ipc_gfx1250(
+    _fa: int, ipc_handle_ptrs: list[int], offsets: list[int]
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_cas_2shot", develop=True)
+def all_reduce_cas_2shot_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    reg_inp_ptr: int = 0,
+    reg_inp_bytes: int = 0,
+    threads_per_block: int = 256,
+    unroll_factor: int = 4,
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="alloc_ll_2shot_scratch", develop=True)
+def alloc_ll_2shot_scratch_gfx1250(_fa: int) -> int: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="init_ll_2shot_peers", develop=True)
+def init_ll_2shot_peers_gfx1250(_fa: int, all_ptrs: list[int]) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="init_ll_2shot_peers_ipc", develop=True)
+def init_ll_2shot_peers_ipc_gfx1250(
+    _fa: int, ipc_handle_ptrs: list[int], offsets: list[int]
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="alloc_ll_poc_scratch", develop=True)
+def alloc_ll_poc_scratch_gfx1250(_fa: int) -> int: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="init_ll_poc_peers_ipc", develop=True)
+def init_ll_poc_peers_ipc_gfx1250(
+    _fa: int, ipc_handle_ptrs: list[int], offsets: list[int]
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_ll", develop=True)
+def all_reduce_ll_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 256,
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_ll_2shot", develop=True)
+def all_reduce_ll_2shot_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 256,
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_ll128v_16lane_pair_2shot", develop=True)
+def all_reduce_ll128v_16lane_pair_2shot_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 1024,
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_ll128v_16lane_pair_2shot_unroll", develop=True)
+def all_reduce_ll128v_16lane_pair_2shot_unroll_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 1024,
+    unroll_factor: int = 2,
+) -> None: ...
+
+
 @compile_ops(GFX1250_MD_NAME, fc_name="dispose", develop=True)
 def dispose_gfx1250(_fa: int) -> None: ...
 
