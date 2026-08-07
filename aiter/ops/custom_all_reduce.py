@@ -36,6 +36,70 @@ def all_reduce(
 
 
 @compile_ops("module_custom_all_reduce", develop=True)
+def alloc_cas_flags(_fa: int) -> int: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def init_cas_peers(_fa: int, all_ptrs: list[int]) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def init_cas_peers_ipc(
+    _fa: int, ipc_handle_ptrs: list[int], offsets: list[int]
+) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def all_reduce_cas(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    use_new: bool,
+    open_fp8_quant: bool,
+    reg_inp_ptr: int,
+    reg_inp_bytes: int,
+) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def alloc_ll_poc_scratch(_fa: int) -> int: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def init_ll_poc_peers_ipc(
+    _fa: int, ipc_handle_ptrs: list[int], offsets: list[int]
+) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def all_reduce_ll(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 256,
+) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def alloc_ll128_scratch(_fa: int) -> int: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def init_ll128_peers_ipc(
+    _fa: int, ipc_handle_ptrs: list[int], offsets: list[int]
+) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def all_reduce_ll128_16lane(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 1024,
+) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
 def reduce_scatter(
     _fa: int,
     inp: torch.Tensor,

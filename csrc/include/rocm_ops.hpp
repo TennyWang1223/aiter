@@ -494,6 +494,46 @@ namespace py = pybind11;
           py::arg("open_fp8_quant"),                                                           \
           py::arg("reg_inp_ptr"),                                                              \
           py::arg("reg_inp_bytes"));                                                           \
+    m.def("alloc_cas_flags", &aiter::alloc_cas_flags, py::arg("_fa"));                         \
+    m.def("init_cas_peers", &aiter::init_cas_peers, py::arg("_fa"), py::arg("all_ptrs"));      \
+    m.def("init_cas_peers_ipc",                                                                \
+          &aiter::init_cas_peers_ipc,                                                          \
+          py::arg("_fa"),                                                                      \
+          py::arg("ipc_handle_ptrs"),                                                          \
+          py::arg("offsets"));                                                                 \
+    m.def("all_reduce_cas",                                                                    \
+          &aiter::all_reduce_cas,                                                              \
+          py::arg("_fa"),                                                                      \
+          py::arg("inp"),                                                                      \
+          py::arg("out"),                                                                      \
+          py::arg("use_new"),                                                                  \
+          py::arg("open_fp8_quant"),                                                           \
+          py::arg("reg_inp_ptr"),                                                              \
+          py::arg("reg_inp_bytes"));                                                           \
+    m.def("alloc_ll_poc_scratch", &aiter::alloc_ll_poc_scratch, py::arg("_fa"));               \
+    m.def("init_ll_poc_peers_ipc",                                                             \
+          &aiter::init_ll_poc_peers_ipc,                                                       \
+          py::arg("_fa"),                                                                      \
+          py::arg("ipc_handle_ptrs"),                                                          \
+          py::arg("offsets"));                                                                 \
+    m.def("all_reduce_ll",                                                                     \
+          &aiter::all_reduce_ll,                                                               \
+          py::arg("_fa"),                                                                      \
+          py::arg("inp"),                                                                      \
+          py::arg("out"),                                                                      \
+          py::arg("threads_per_block") = 256);                                                 \
+    m.def("alloc_ll128_scratch", &aiter::alloc_ll128_scratch, py::arg("_fa"));                 \
+    m.def("init_ll128_peers_ipc",                                                              \
+          &aiter::init_ll128_peers_ipc,                                                        \
+          py::arg("_fa"),                                                                      \
+          py::arg("ipc_handle_ptrs"),                                                          \
+          py::arg("offsets"));                                                                 \
+    m.def("all_reduce_ll128_16lane",                                                           \
+          &aiter::all_reduce_ll128_16lane,                                                     \
+          py::arg("_fa"),                                                                      \
+          py::arg("inp"),                                                                      \
+          py::arg("out"),                                                                      \
+          py::arg("threads_per_block") = 1024);                                                \
     m.def("reduce_scatter",                                                                    \
           &aiter::reduce_scatter,                                                              \
           py::arg("_fa"),                                                                      \

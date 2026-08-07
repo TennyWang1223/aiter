@@ -38,6 +38,41 @@ void all_reduce(fptr_t _fa,
                 bool open_fp8_quant,
                 int64_t reg_inp_ptr,
                 int64_t reg_inp_bytes);
+// CAS-sync all-reduce: same dispatch as all_reduce(use_new=true) but the
+// kernels use cas_sync barriers. Requires the CAS flag table to be set up via
+// alloc_cas_flags + init_cas_peers[_ipc] first.
+int64_t alloc_cas_flags(fptr_t _fa);
+void init_cas_peers(fptr_t _fa, const std::vector<int64_t>& all_ptrs);
+void init_cas_peers_ipc(fptr_t _fa,
+                        const std::vector<int64_t>& ipc_handle_ptrs,
+                        const std::vector<int64_t>& offsets);
+void all_reduce_cas(fptr_t _fa,
+                    const aiter_tensor_t& inp,
+                    const aiter_tensor_t& out,
+                    bool use_new,
+                    bool open_fp8_quant,
+                    int64_t reg_inp_ptr,
+                    int64_t reg_inp_bytes);
+// LL 1-shot all-reduce (flag-in-data, no grid barrier). Requires the LL POC
+// scratch to be set up via alloc_ll_poc_scratch + init_ll_poc_peers_ipc first.
+int64_t alloc_ll_poc_scratch(fptr_t _fa);
+void init_ll_poc_peers_ipc(fptr_t _fa,
+                           const std::vector<int64_t>& ipc_handle_ptrs,
+                           const std::vector<int64_t>& offsets);
+void all_reduce_ll(fptr_t _fa,
+                   const aiter_tensor_t& inp,
+                   const aiter_tensor_t& out,
+                   int64_t threads_per_block);
+// LL128 16lane-pair 1-shot all-reduce (flag-in-data, no grid barrier). Requires
+// the LL128 scratch to be set up via alloc_ll128_scratch + init_ll128_peers_ipc.
+int64_t alloc_ll128_scratch(fptr_t _fa);
+void init_ll128_peers_ipc(fptr_t _fa,
+                          const std::vector<int64_t>& ipc_handle_ptrs,
+                          const std::vector<int64_t>& offsets);
+void all_reduce_ll128_16lane(fptr_t _fa,
+                             const aiter_tensor_t& inp,
+                             const aiter_tensor_t& out,
+                             int64_t threads_per_block);
 // reduce_scatter dispatcher. (m, n, k, split_dim) describe the canonical
 // shape the Python wrapper collapsed the input to:
 //   split_dim = 0 (kFirst): only `k` (= numel) used

@@ -117,6 +117,42 @@ static void _all_reduce(fptr_t _fa, void* inp, void* out,
     }
 }
 
+static void _all_reduce_cas(fptr_t _fa, void* inp, void* out,
+                            int64_t numel, AiterDtype dtype,
+                            bool is_broadcast_reg_outptr)
+{
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    switch(dtype)
+    {
+    case AITER_DTYPE_fp32: {
+        fa->allreduce_cas<opus::fp32_t>(stream,
+                                        reinterpret_cast<opus::fp32_t*>(inp),
+                                        reinterpret_cast<opus::fp32_t*>(out),
+                                        numel, is_broadcast_reg_outptr);
+        break;
+    }
+    case AITER_DTYPE_fp16: {
+        fa->allreduce_cas<opus::fp16_t>(stream,
+                                        reinterpret_cast<opus::fp16_t*>(inp),
+                                        reinterpret_cast<opus::fp16_t*>(out),
+                                        numel, is_broadcast_reg_outptr);
+        break;
+    }
+#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
+    case AITER_DTYPE_bf16: {
+        fa->allreduce_cas<opus::bf16_t>(stream,
+                                        reinterpret_cast<opus::bf16_t*>(inp),
+                                        reinterpret_cast<opus::bf16_t*>(out),
+                                        numel, is_broadcast_reg_outptr);
+        break;
+    }
+#endif
+    default:
+        throw std::runtime_error("custom allreduce only supports float32, float16 and bfloat16");
+    }
+}
+
 static void _reduce_scatter(fptr_t _fa, void* inp, void* out,
                             int m, int n, int k,
                             aiter::ReduceScatterSplitDim split_dim,
@@ -438,6 +474,195 @@ void all_reduce(fptr_t _fa,
 
     _all_reduce(_fa, actual_inp, actual_out, numel, dtype,
                 use_new, open_fp8_quant, is_broadcast_reg_outptr);
+}
+
+// ---- CAS-sync all-reduce ----
+
+int64_t alloc_cas_flags(fptr_t _fa)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    return (int64_t)fa->alloc_cas_flags_();
+}
+
+void init_cas_peers(fptr_t _fa, const std::vector<int64_t>& all_ptrs)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    fa->init_cas_peers_(all_ptrs);
+}
+
+void init_cas_peers_ipc(fptr_t _fa,
+                        const std::vector<int64_t>& ipc_handle_ptrs,
+                        const std::vector<int64_t>& offsets)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    int world_size = offsets.size();
+    std::vector<hipIpcMemHandle_t> ipc_handles(world_size);
+    for(int i = 0; i < world_size; i++)
+    {
+        std::memcpy(&ipc_handles[i], (void*)ipc_handle_ptrs[i], sizeof(hipIpcMemHandle_t));
+    }
+    fa->init_cas_peers_ipc_(ipc_handles.data(), offsets.data());
+}
+
+void all_reduce_cas(fptr_t _fa,
+                    const aiter_tensor_t& inp,
+                    const aiter_tensor_t& out,
+                    bool use_new, bool open_fp8_quant,
+                    int64_t reg_inp_ptr, int64_t reg_inp_bytes)
+{
+    (void)use_new;
+    (void)open_fp8_quant;
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto dtype     = inp.dtype();
+    int64_t numel  = inp.numel();
+    int64_t data_bytes = numel * inp.element_size();
+
+    void* actual_inp = inp.data_ptr();
+    void* actual_out = out.data_ptr();
+
+    bool is_broadcast_reg_outptr = (reg_inp_ptr == 0);
+
+    if(reg_inp_ptr != 0)
+    {
+        if(data_bytes > reg_inp_bytes)
+            throw std::runtime_error("registered buffer is too small to contain the input");
+        HIP_CALL(hipMemcpyAsync((void*)reg_inp_ptr, actual_inp, data_bytes,
+                                hipMemcpyDeviceToDevice, stream));
+        actual_inp = (void*)reg_inp_ptr;
+    }
+
+    _all_reduce_cas(_fa, actual_inp, actual_out, numel, dtype, is_broadcast_reg_outptr);
+}
+
+// ---- LL 1-shot all-reduce (flag-in-data, POC scratch) ----
+
+int64_t alloc_ll_poc_scratch(fptr_t _fa)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    return (int64_t)fa->alloc_ll_poc_scratch_();
+}
+
+void init_ll_poc_peers_ipc(fptr_t _fa,
+                           const std::vector<int64_t>& ipc_handle_ptrs,
+                           const std::vector<int64_t>& offsets)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    int world_size = offsets.size();
+    std::vector<hipIpcMemHandle_t> ipc_handles(world_size);
+    for(int i = 0; i < world_size; i++)
+    {
+        std::memcpy(&ipc_handles[i], (void*)ipc_handle_ptrs[i], sizeof(hipIpcMemHandle_t));
+    }
+    fa->init_ll_poc_peers_ipc_(ipc_handles.data(), offsets.data());
+}
+
+void all_reduce_ll(fptr_t _fa,
+                   const aiter_tensor_t& inp,
+                   const aiter_tensor_t& out,
+                   int64_t threads_per_block)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto fa    = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    auto dtype = inp.dtype();
+    int numel  = inp.numel();
+    int tpb    = static_cast<int>(threads_per_block);
+
+    switch(dtype)
+    {
+    case AITER_DTYPE_fp32:
+        fa->allreduce_ll_poc<opus::fp32_t>(
+            stream,
+            reinterpret_cast<const opus::fp32_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::fp32_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+    case AITER_DTYPE_fp16:
+        fa->allreduce_ll_poc<opus::fp16_t>(
+            stream,
+            reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
+    case AITER_DTYPE_bf16:
+        fa->allreduce_ll_poc<opus::bf16_t>(
+            stream,
+            reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+#endif
+    default:
+        throw std::runtime_error(
+            "all_reduce_ll only supports float32, float16 and bfloat16");
+    }
+}
+
+// ---- LL128 16lane-pair 1-shot all-reduce (flag-in-data, LL128 scratch) ----
+
+int64_t alloc_ll128_scratch(fptr_t _fa)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    return (int64_t)fa->alloc_ll128_scratch_();
+}
+
+void init_ll128_peers_ipc(fptr_t _fa,
+                          const std::vector<int64_t>& ipc_handle_ptrs,
+                          const std::vector<int64_t>& offsets)
+{
+    auto fa         = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    int  world_size = offsets.size();
+    std::vector<hipIpcMemHandle_t> ipc_handles(world_size);
+    for(int i = 0; i < world_size; i++)
+    {
+        std::memcpy(&ipc_handles[i], (void*)ipc_handle_ptrs[i], sizeof(hipIpcMemHandle_t));
+    }
+    fa->init_ll128_peers_ipc_(ipc_handles.data(), offsets.data());
+}
+
+void all_reduce_ll128_16lane(fptr_t _fa,
+                             const aiter_tensor_t& inp,
+                             const aiter_tensor_t& out,
+                             int64_t threads_per_block)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t    stream = aiter::getCurrentHIPStream();
+    auto           fa     = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    auto           dtype  = inp.dtype();
+    int            numel  = inp.numel();
+    int            tpb    = static_cast<int>(threads_per_block);
+
+    switch(dtype)
+    {
+    case AITER_DTYPE_fp32:
+        fa->allreduce_ll128v_16lane_pair<opus::fp32_t>(
+            stream,
+            reinterpret_cast<const opus::fp32_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::fp32_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+    case AITER_DTYPE_fp16:
+        fa->allreduce_ll128v_16lane_pair<opus::fp16_t>(
+            stream,
+            reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+#if(__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
+    case AITER_DTYPE_bf16:
+        fa->allreduce_ll128v_16lane_pair<opus::bf16_t>(
+            stream,
+            reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+#endif
+    default:
+        throw std::runtime_error(
+            "all_reduce_ll128_16lane only supports float32, float16 and bfloat16");
+    }
 }
 
 void reduce_scatter(fptr_t _fa,

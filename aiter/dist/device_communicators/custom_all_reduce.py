@@ -1004,6 +1004,14 @@ class CustomAllreduce:
                 self._init_ll128_ipc()
                 self._init_ll_2shot_ipc()
                 self._init_cas_flags_ipc()
+        else:
+            # gfx9 (old arch): set up the CAS barrier flag table, the LL POC
+            # scratch and the LL128 16lane scratch so the all_reduce_cas /
+            # all_reduce_ll / all_reduce_ll128_16lane paths can be benchmarked
+            # against the baseline.
+            self._init_cas_flags_ipc_gfx9()
+            self._init_ll_poc_ipc_gfx9()
+            self._init_ll128_ipc_gfx9()
 
     def _init_ll128_ipc(self):
         """Allocate LL128 scratch and exchange IPC handles across ranks."""
@@ -1020,6 +1028,36 @@ class CustomAllreduce:
         flags_ptr = ops.alloc_cas_flags_gfx1250(self._ptr)
         handles, offsets = self._pool._broadcast_ipc(flags_ptr)
         ops.init_cas_peers_ipc_gfx1250(
+            self._ptr,
+            [h.data_ptr() for h in handles],
+            offsets,
+        )
+
+    def _init_cas_flags_ipc_gfx9(self):
+        """gfx9: allocate CAS flag buffer and exchange IPC handles across ranks."""
+        flags_ptr = ops.alloc_cas_flags(self._ptr)
+        handles, offsets = self._pool._broadcast_ipc(flags_ptr)
+        ops.init_cas_peers_ipc(
+            self._ptr,
+            [h.data_ptr() for h in handles],
+            offsets,
+        )
+
+    def _init_ll_poc_ipc_gfx9(self):
+        """gfx9: allocate LL POC scratch and exchange IPC handles across ranks."""
+        scratch_ptr = ops.alloc_ll_poc_scratch(self._ptr)
+        handles, offsets = self._pool._broadcast_ipc(scratch_ptr)
+        ops.init_ll_poc_peers_ipc(
+            self._ptr,
+            [h.data_ptr() for h in handles],
+            offsets,
+        )
+
+    def _init_ll128_ipc_gfx9(self):
+        """gfx9: allocate LL128 16lane scratch and exchange IPC handles across ranks."""
+        scratch_ptr = ops.alloc_ll128_scratch(self._ptr)
+        handles, offsets = self._pool._broadcast_ipc(scratch_ptr)
+        ops.init_ll128_peers_ipc(
             self._ptr,
             [h.data_ptr() for h in handles],
             offsets,
@@ -1171,6 +1209,77 @@ class CustomAllreduce:
             reg_inp,
             reg_inp_bytes,
         )
+        return out
+
+    def all_reduce_cas(
+        self,
+        inp: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        use_new: bool = True,
+        open_fp8_quant: bool = False,
+        registered_input: bool = False,
+    ):
+        """Out-of-place all reduce using CAS-sync kernels (gfx9 only).
+
+        Same dispatch as all_reduce(use_new=True) but the kernels use cas_sync
+        barriers instead of start_sync/end_sync. Requires the CAS flag table to
+        have been initialised at construction (_init_cas_flags_ipc_gfx9).
+        """
+        if out is None:
+            out = torch.empty_like(inp)
+        assert is_weak_contiguous(out), "output tensor is not weak-contiguous"
+        reg_inp = 0 if registered_input else self._pool["input"].data_ptr
+        reg_inp_bytes = 0 if registered_input else self._pool["input"].max_size
+        ops.all_reduce_cas(
+            self._ptr,
+            inp,
+            out,
+            use_new,
+            open_fp8_quant,
+            reg_inp,
+            reg_inp_bytes,
+        )
+        return out
+
+    def all_reduce_ll(
+        self,
+        inp: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        threads_per_block: int = 256,
+    ):
+        """Out-of-place LL 1-shot all reduce (gfx9 only).
+
+        Flag-in-data, no grid barrier. Each rank reads inp locally and publishes
+        it into peers' LL POC scratch (initialised at construction via
+        _init_ll_poc_ipc_gfx9), then polls its own scratch and reduces. inp is
+        only accessed locally, so it needs no IPC registration.
+        """
+        if out is None:
+            out = torch.empty_like(inp)
+        assert is_weak_contiguous(out), "output tensor is not weak-contiguous"
+        ops.all_reduce_ll(self._ptr, inp, out, threads_per_block)
+        return out
+
+    def all_reduce_ll128_16lane(
+        self,
+        inp: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        threads_per_block: int = 1024,
+    ):
+        """Out-of-place LL128 16lane-pair 1-shot all reduce (gfx9 only).
+
+        Flag-in-data over 128B lines, no grid barrier. Each rank reads inp
+        locally and publishes it into peers' LL128 scratch (initialised at
+        construction via _init_ll128_ipc_gfx9), then polls its own scratch and
+        reduces. inp is only accessed locally, so it needs no IPC registration.
+        """
+        if out is None:
+            out = torch.empty_like(inp)
+        assert is_weak_contiguous(out), "output tensor is not weak-contiguous"
+        ops.all_reduce_ll128_16lane(self._ptr, inp, out, threads_per_block)
         return out
 
     def custom_all_reduce(

@@ -261,6 +261,504 @@ DINLINE void end_sync(const RankSignals& sg,
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// CAS-based synchronisation primitives (ported from RCCL ipc_gpu_barrier.h)
+// ---------------------------------------------------------------------------
+// putFlag/waitFlag use compare-and-swap (system-scope atomic RMW) instead of
+// separate store+load. The flag toggles 0<->1, self-resetting: putFlag sets
+// 0->1, waitFlag clears 1->0. No epoch counter needed.
+
+constexpr int kCasMaxRanks  = 8;
+constexpr int kCasFlagAlign = 128; // cache-line align each block's flags
+
+template <int Sem>
+DINLINE uint32_t cas_flag(uint32_t* addr, uint32_t compare, uint32_t val)
+{
+    __atomic_compare_exchange_n(addr, &compare, val, false, Sem, __ATOMIC_RELAXED);
+    return compare;
+}
+
+template <int Sem>
+DINLINE void putFlag(uint32_t* addr)
+{
+    while(cas_flag<Sem>(addr, 0u, 1u) != 0u)
+        ;
+}
+
+template <int Sem>
+DINLINE void waitFlag(uint32_t* addr)
+{
+    while(cas_flag<Sem>(addr, 1u, 0u) != 1u)
+        ;
+}
+
+// Flag buffer layout: flags[block * kCasMaxRanks + senderRank].
+// Each rank allocates its own flag buffer (IPC-shared); peerFlags[r] points
+// to rank r's buffer.
+DINLINE int casFlagIdx(int senderRank, int block)
+{
+    return block * kCasMaxRanks + senderRank;
+}
+
+// CAS grid barrier: all blocks synchronise across GPUs.
+// hasPrev=true  -> __syncthreads() before (flush preceding writes)
+// hasNext=true  -> __syncthreads() after  (ensure subsequent reads see data)
+template <int ngpus, bool hasPrev, bool hasNext>
+DINLINE void cas_sync(uint32_t* const* __restrict__ peerFlags, int selfRank)
+{
+    if constexpr(hasPrev)
+        __syncthreads();
+
+    if(threadIdx.x < ngpus)
+    {
+        int peerRank = threadIdx.x;
+        // Signal: write into peer's flag buffer
+        if constexpr(hasPrev)
+            putFlag<__ATOMIC_RELEASE>(peerFlags[peerRank] + casFlagIdx(selfRank, blockIdx.x));
+        else
+            putFlag<__ATOMIC_RELAXED>(peerFlags[peerRank] + casFlagIdx(selfRank, blockIdx.x));
+
+        // Wait: poll own flag buffer
+        if constexpr(hasNext)
+            waitFlag<__ATOMIC_ACQUIRE>(peerFlags[selfRank] + casFlagIdx(peerRank, blockIdx.x));
+        else
+            waitFlag<__ATOMIC_RELAXED>(peerFlags[selfRank] + casFlagIdx(peerRank, blockIdx.x));
+    }
+
+    if constexpr(hasNext)
+        __syncthreads();
+}
+
+// ---------------------------------------------------------------------------
+// LL (low-latency) small-message all-reduce — gfx9 port of ar_ll_gfx1250.
+// ---------------------------------------------------------------------------
+// Flag-in-data, zero GPU barrier: each 16B line carries 8B payload + two 4B
+// epoch flags. A rank publishes its sendbuff into every peer's staging scratch,
+// then polls its own scratch for the peers' lines (spinning on the flag) and
+// reduces in fp32. Scratch is independently hipMalloc'd per rank and exchanged
+// via IPC (the "POC" scratch model).
+//
+// gfx1250 writes each line via __builtin_amdgcn_global_store_b128 (a single 16B
+// system-scope transaction). That builtin does not exist on gfx9, so here we
+// store/load a 16B vector via __builtin_nontemporal_store/load, which the
+// compiler lowers to a single global_store_dwordx4 / global_load_dwordx4 (nt)
+// — one 16B transaction, keeping a line's data+flag atomic w.r.t. a peer
+// reader. Cross-device visibility ordering is not guaranteed at the same scope
+// as gfx1250's system-scope b128; correctness must be validated by the bench's
+// err check on real multi-GPU runs.
+
+constexpr int    kLLMaxRanks        = 8;      // gfx9 supports up to 8 ranks
+constexpr size_t kLLScratchCapBytes = 262144; // 256 KiB per-message slot cap
+constexpr size_t kLLPackCapacity    = kLLScratchCapBytes / 8; // 32768 packets
+
+// 16-byte LL line: two (4B data, 4B flag) pairs carrying 8B of payload.
+union LLPackedMsg
+{
+    struct
+    {
+        uint32_t data0;
+        uint32_t flag0;
+        uint32_t data1;
+        uint32_t flag1;
+    };
+    uint4 raw;
+};
+static_assert(sizeof(LLPackedMsg) == 16, "LLPackedMsg must be exactly 16 bytes");
+
+// LL POC scratch cap (bytes) per rank message. Default 512 MiB; override with
+// AITER_LL_POC_SCRATCH_CAP_MB. Scratch = 2 banks * nRanks * ceil(cap/8) * 16B.
+inline size_t llPocScratchCapBytes()
+{
+    static const size_t cap = []() {
+        const char* e = std::getenv("AITER_LL_POC_SCRATCH_CAP_MB");
+        size_t mb = 512;
+        if(e)
+        {
+            size_t v = std::strtoull(e, nullptr, 10);
+            if(v > 0)
+                mb = v;
+        }
+        return mb * 1024 * 1024;
+    }();
+    return cap;
+}
+
+inline size_t llPocSlotCapPk()
+{
+    return llPocScratchCapBytes() / 8;
+}
+
+inline size_t llPocScratchBytes(int nRanks)
+{
+    return (size_t)2 * nRanks * llPocSlotCapPk() * sizeof(LLPackedMsg);
+}
+
+// gfx9 16B single-transaction store/load: a 16B vector via nontemporal
+// store/load lowers to a single global_store/load_dwordx4 (nt).
+using llx_v4u = __attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int;
+
+DINLINE void ll_store_b128(uint32_t* dst, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
+{
+    union
+    {
+        llx_v4u  v;
+        uint32_t w[4];
+    } u;
+    u.w[0] = a0;
+    u.w[1] = a1;
+    u.w[2] = a2;
+    u.w[3] = a3;
+    __builtin_nontemporal_store(u.v, reinterpret_cast<llx_v4u*>(dst));
+    asm volatile("" ::: "memory");
+}
+
+DINLINE void ll_load_b128(
+    const uint32_t* src, uint32_t& o0, uint32_t& o1, uint32_t& o2, uint32_t& o3)
+{
+    asm volatile("" ::: "memory");
+    union
+    {
+        llx_v4u  v;
+        uint32_t w[4];
+    } u;
+    u.v = __builtin_nontemporal_load(reinterpret_cast<llx_v4u*>(const_cast<uint32_t*>(src)));
+    o0  = u.w[0];
+    o1  = u.w[1];
+    o2  = u.w[2];
+    o3  = u.w[3];
+}
+
+// LL flat all-reduce. 1D grid over 8-byte packets.
+//
+// Phase 1 (publish): rank writes its full sendbuff into every peer's scratch at
+// slot[rank], as LL lines carrying the epoch flag.
+// Phase 2 (reduce): rank polls its own scratch slots for the other ranks
+// (waiting on the flag), sums them with its own sendbuff (fp32 accumulation),
+// and writes recvbuff. Self is read directly from sendbuff.
+//
+// Graph-safe device epoch: each block owns a persistent device flag
+// block_flags[blockIdx.x] that the kernel itself bumps. Scratch is
+// double-buffered (bank = epoch & 1); the per-epoch flag disambiguates stale
+// lines, so no clearing is needed and it survives CUDA-graph replay.
+template <typename T, int ngpus, int BLOCK_SIZE = 256>
+__global__ void __launch_bounds__(BLOCK_SIZE) ar_ll_gfx9(
+    T* const* __restrict__ peer_scratch, // ngpus scratch bases (device table)
+    T* __restrict__ recvbuff,
+    const T* __restrict__ sendbuff,
+    size_t nPk,          // number of 8-byte packets = bytes / 8
+    int rank,
+    uint32_t* __restrict__ block_flags, // device array[gridDim.x], persisted
+    size_t slotStridePk = kLLPackCapacity) // per-rank slot capacity in packets
+{
+    constexpr int LP = 8 / sizeof(T); // elements per 8-byte payload
+    using PL         = typename opus::vector_t<T, LP>;
+    using AL         = typename opus::vector_t<opus::fp32_t, LP>;
+    const size_t slot = slotStridePk;
+
+    __shared__ uint32_t s_flag;
+    if(threadIdx.x == 0)
+    {
+        uint32_t f = block_flags[blockIdx.x] + 1u;
+        if(f == 0u)
+            f = 1u; // flag is never 0 (0 == cleared scratch)
+        s_flag = f;
+    }
+    __syncthreads();
+    const uint32_t flag        = s_flag;
+    const size_t   bankOffPkts = (size_t)(flag & 1u) * (size_t)ngpus * slot;
+
+    const size_t gtid   = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+
+    const uint32_t* in = reinterpret_cast<const uint32_t*>(sendbuff);
+
+    // Phase 1: publish my payload into every peer's slot[rank].
+    for(size_t pk = gtid; pk < nPk; pk += stride)
+    {
+        const uint32_t d0 = in[2 * pk];
+        const uint32_t d1 = in[2 * pk + 1];
+#pragma unroll
+        for(int r = 1; r < ngpus; ++r)
+        {
+            int          peer = (rank + r) % ngpus;
+            LLPackedMsg* dst  = reinterpret_cast<LLPackedMsg*>(peer_scratch[peer]) +
+                               bankOffPkts + (size_t)rank * slot;
+            ll_store_b128(reinterpret_cast<uint32_t*>(&dst[pk]), d0, flag, d1, flag);
+        }
+    }
+
+    // Phase 2: poll my slots for the other ranks, reduce with my own data.
+    LLPackedMsg* myBase =
+        reinterpret_cast<LLPackedMsg*>(peer_scratch[rank]) + bankOffPkts;
+    for(size_t pk = gtid; pk < nPk; pk += stride)
+    {
+        PL selfv = *reinterpret_cast<const PL*>(&in[2 * pk]);
+        AL acc;
+#pragma unroll
+        for(int j = 0; j < LP; ++j)
+            acc[j] = upcast_s(selfv[j]);
+
+        for(int r = 1; r < ngpus; ++r)
+        {
+            int                   peer = (rank + r) % ngpus;
+            volatile LLPackedMsg* src  = myBase + (size_t)peer * slot;
+            uint32_t d0, f0, d1, f1;
+            do
+            {
+                ll_load_b128(
+                    reinterpret_cast<const uint32_t*>(const_cast<LLPackedMsg*>(&src[pk])),
+                    d0, f0, d1, f1);
+            } while(f0 != flag || f1 != flag);
+
+            const uint32_t w[2] = {d0, d1};
+            PL             pv   = *reinterpret_cast<const PL*>(w);
+#pragma unroll
+            for(int j = 0; j < LP; ++j)
+                acc[j] += upcast_s(pv[j]);
+        }
+
+        PL ov;
+#pragma unroll
+        for(int j = 0; j < LP; ++j)
+            ov[j] = downcast_s<T>(acc[j]);
+        reinterpret_cast<PL*>(recvbuff)[pk] = ov;
+    }
+
+    if(threadIdx.x == 0)
+        block_flags[blockIdx.x] = flag;
+}
+
+// ---------------------------------------------------------------------------
+// LL128 16-lane-pair small-message all-reduce — gfx9 port of
+// ar_ll128v_16lane_pair (gfx1250). Independent interface / scratch / epoch.
+// ---------------------------------------------------------------------------
+// A 128-byte "line" holds 15 x 8B payload words + 1 x 8B epoch flag (word 15).
+// A 16-lane group cooperatively publishes one line per iteration: lane L owns
+// word L (data), lane 15 owns the flag. Publish and reduce use paired b128:
+// even lane packs its own 8B word + its odd neighbour's 8B word into a single
+// 16B transaction (ll_store_b128 / ll_load_b128). The reader spins on lane 14's
+// b128 load, whose dword2 is the flag word's low 32 bits.
+//
+// Reuses the same gfx9 nontemporal-b128 store/load, per-block epoch and
+// double-buffered scratch model as ar_ll_gfx9 above; only the line geometry
+// (128B / 16 lanes) and the paired-b128 access pattern differ.
+
+constexpr int    kLL128MaxBlocks = 256;
+constexpr int    kLL128LineElems = 16;
+constexpr int    kLL128DataElems = 15;
+constexpr int    kLL128FlagElem  = 15;
+constexpr int    kLL128Lanes     = 16;
+
+struct LLLine128
+{
+    uint64_t w[kLL128LineElems];
+};
+static_assert(sizeof(LLLine128) == 128, "LLLine128 must be exactly 128 bytes");
+
+__host__ __device__ __forceinline__ size_t ll128NumLines(size_t nWords)
+{
+    return (nWords + (size_t)kLL128DataElems - 1) / (size_t)kLL128DataElems;
+}
+
+// LL128 scratch cap (bytes) per rank message. Default 512 MiB; override with
+// AITER_LL128_SCRATCH_CAP_MB. Scratch = 2 banks * nRanks * slotCapLines * 128B.
+inline size_t ll128ScratchCapBytes()
+{
+    static const size_t cap = []() {
+        const char* e = std::getenv("AITER_LL128_SCRATCH_CAP_MB");
+        size_t      mb = 512;
+        if(e)
+        {
+            size_t v = std::strtoull(e, nullptr, 10);
+            if(v > 0)
+                mb = v;
+        }
+        return mb * 1024 * 1024;
+    }();
+    return cap;
+}
+
+inline size_t ll128SlotCapLines()
+{
+    // Each line carries 120B (15 x 8B) of payload.
+    constexpr size_t payloadPerLine = (size_t)kLL128DataElems * 8;
+    return (ll128ScratchCapBytes() + payloadPerLine - 1) / payloadPerLine;
+}
+
+inline size_t ll128ScratchBytes(int nRanks)
+{
+    return (size_t)2 * nRanks * ll128SlotCapLines() * sizeof(LLLine128);
+}
+
+// Add two 8B payload words element-wise in fp32 (matches ar_ll_gfx9 accumulate).
+template <typename T>
+DINLINE uint64_t ll128_add_word(uint64_t a, uint64_t b)
+{
+    constexpr int LP = 8 / sizeof(T);
+    using PL         = typename opus::vector_t<T, LP>;
+    PL pa = *reinterpret_cast<const PL*>(&a);
+    PL pb = *reinterpret_cast<const PL*>(&b);
+    PL pr;
+#pragma unroll
+    for(int j = 0; j < LP; ++j)
+        pr[j] = downcast_s<T>(upcast_s(pa[j]) + upcast_s(pb[j]));
+    uint64_t r;
+    __builtin_memcpy(&r, &pr, 8);
+    return r;
+}
+
+// Per-block epoch (graph-safe), shared by the LL128 16lane kernel.
+DINLINE uint32_t ll128EpochBegin(const uint32_t* __restrict__ epochDev,
+                                 int flatBlockId,
+                                 uint32_t& s_flag)
+{
+    if(threadIdx.x == 0)
+    {
+        uint32_t f = epochDev[flatBlockId] + 1u;
+        if(f == 0u)
+            f = 2u; // skip 0 sentinel; preserve bank parity
+        s_flag = f;
+    }
+    __syncthreads();
+    return s_flag;
+}
+
+DINLINE void ll128EpochEnd(uint32_t* __restrict__ epochDev,
+                           int flatBlockId,
+                           int total,
+                           int epochLen,
+                           uint32_t flag)
+{
+    if(threadIdx.x == 0)
+    {
+        for(int e = flatBlockId; e < epochLen; e += total)
+            epochDev[e] = flag;
+    }
+}
+
+// LL128 16-lane-pair flat all-reduce kernel. 16-lane groups over 128B lines,
+// two-phase publish+reduce, flag-in-data (word 15).
+template <typename T, int ngpus, int BLOCK_SIZE = 1024>
+__global__ void __launch_bounds__(BLOCK_SIZE) ar_ll128v_16lane_pair_gfx9(
+    T* const* __restrict__ peerScratch,
+    T* __restrict__ recvbuff,
+    const T* __restrict__ sendbuff,
+    size_t count,
+    int selfRank,
+    uint32_t* __restrict__ epochDev,
+    int epochLen,
+    size_t slotStrideLines)
+{
+    const size_t bytes    = count * sizeof(T);
+    const size_t nWords   = bytes >> 3;
+    const size_t numLines = ll128NumLines(nWords);
+    const size_t slot     = slotStrideLines;
+
+    const int flatBlockId = blockIdx.x;
+    const int total       = gridDim.x;
+    __shared__ uint32_t s_flag;
+    const uint32_t flag            = ll128EpochBegin(epochDev, flatBlockId, s_flag);
+    const size_t   bankOffsetLines = (size_t)(flag & 1u) * (size_t)ngpus * slot;
+
+    const int    lane        = threadIdx.x % kLL128Lanes;
+    const int    group       = threadIdx.x / kLL128Lanes;
+    const int    groups      = blockDim.x / kLL128Lanes;
+    const size_t groupBase   = (size_t)blockIdx.x * (size_t)groups + (size_t)group;
+    const size_t groupStride = (size_t)gridDim.x * (size_t)groups;
+
+    const bool isEven   = (lane & 1) == 0;
+    const int  pairBase = lane & ~1;
+
+    const uint64_t* sw = reinterpret_cast<const uint64_t*>(sendbuff);
+
+    // Phase 1: publish via paired b128.
+    for(size_t ln = groupBase; ln < numLines; ln += groupStride)
+    {
+        const size_t base  = ln * (size_t)kLL128DataElems;
+        uint64_t     myVal = 0ull;
+        if(lane < kLL128DataElems)
+        {
+            const size_t e = base + (size_t)lane;
+            myVal          = (e < nWords) ? sw[e] : 0ull;
+        }
+        if(lane == kLL128FlagElem)
+            myVal = (uint64_t)flag;
+
+        uint32_t myLo  = (uint32_t)myVal;
+        uint32_t myHi  = (uint32_t)(myVal >> 32);
+        uint32_t oddLo = __shfl(myLo, lane | 1, kLL128Lanes);
+        uint32_t oddHi = __shfl(myHi, lane | 1, kLL128Lanes);
+
+#pragma unroll
+        for(int r = 1; r < ngpus; ++r)
+        {
+            const int peer = (selfRank + r) % ngpus;
+            uint32_t* dst  = reinterpret_cast<uint32_t*>(
+                &(reinterpret_cast<LLLine128*>(peerScratch[peer]) + bankOffsetLines +
+                  (size_t)selfRank * slot)[ln]);
+
+            if(isEven)
+                ll_store_b128(dst + pairBase * 2, myLo, myHi, oddLo, oddHi);
+        }
+    }
+
+    // Phase 2: poll flag and reduce via paired b128.
+    LLLine128* myBase =
+        reinterpret_cast<LLLine128*>(peerScratch[selfRank]) + bankOffsetLines;
+    uint64_t* outW = reinterpret_cast<uint64_t*>(recvbuff);
+
+    for(size_t ln = groupBase; ln < numLines; ln += groupStride)
+    {
+        const size_t base    = ln * (size_t)kLL128DataElems;
+        const size_t e       = base + (size_t)lane;
+        const bool   hasWord = (lane < kLL128DataElems) && (e < nWords);
+        uint64_t     acc     = hasWord ? sw[e] : 0ull;
+
+        for(int r = 1; r < ngpus; ++r)
+        {
+            const int       peer = (selfRank + r) % ngpus;
+            const uint32_t* src  = reinterpret_cast<const uint32_t*>(
+                &(myBase + (size_t)peer * slot)[ln]);
+
+            // Lane 14 (even) polls word14+word15 pair; word15 low 32b = flag.
+            uint32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+            if(lane == 14)
+            {
+                do
+                {
+                    ll_load_b128(src + 14 * 2, p0, p1, p2, p3);
+                } while(p2 != flag);
+            }
+            uint32_t ready = __shfl((lane == 14) ? p2 : 0u, 14, kLL128Lanes);
+            (void)ready;
+
+            if(isEven && pairBase != 14)
+                ll_load_b128(src + pairBase * 2, p0, p1, p2, p3);
+
+            uint32_t evenLo  = isEven ? p0 : 0u;
+            uint32_t evenHi  = isEven ? p1 : 0u;
+            uint32_t oddLo_v = isEven ? p2 : 0u;
+            uint32_t oddHi_v = isEven ? p3 : 0u;
+            uint32_t rxLo    = __shfl(oddLo_v, pairBase, kLL128Lanes);
+            uint32_t rxHi    = __shfl(oddHi_v, pairBase, kLL128Lanes);
+
+            uint64_t peerVal;
+            if(isEven)
+                peerVal = ((uint64_t)evenHi << 32) | (uint64_t)evenLo;
+            else
+                peerVal = ((uint64_t)rxHi << 32) | (uint64_t)rxLo;
+
+            if(hasWord)
+                acc = ll128_add_word<T>(acc, peerVal);
+        }
+
+        if(hasWord)
+            outW[e] = acc;
+    }
+
+    ll128EpochEnd(epochDev, flatBlockId, total, epochLen, flag);
+}
+
 template <typename P, int ngpus, typename A>
 DINLINE P packed_reduce(const P* ptrs[], int idx)
 {
@@ -670,6 +1168,358 @@ __global__ void __launch_bounds__(512, 1)
         }
     }
     end_sync<ngpus>(sg, self_sg, rank);
+
+    if(!is_broadcast_reg_outptr)
+    {
+        // stage 3: get the output from tmp_buffer
+        end = warp_id == ngpus - 1 ? size : start + part;
+        for(int idx = start + tid; idx < end; idx += stride)
+        {
+            ((P*)result)[idx] = tmp_out[idx + stage3_offset];
+        }
+    }
+}
+
+// ===========================================================================
+// CAS-sync variants of the pure-allreduce kernels.
+//
+// These are byte-for-byte copies of cross_device_reduce_{1stage,2stage,
+// 2stage_naive,2stage_write_mode} except the start_sync/end_sync barriers are
+// replaced by cas_sync (compare-and-swap barrier). An extra `peerFlags` arg
+// carries the per-rank CAS flag table. The RankSignals/Signal args are kept
+// so the 2-stage kernels still reach the meta-buffer tmp region via
+// get_tmp_buf(sg.signals[...]).
+//
+// Barrier mapping:
+//   start_sync<ngpus>          -> cas_sync<ngpus, false, true>
+//   end_sync<ngpus, false>     -> cas_sync<ngpus, true, true>
+//   end_sync<ngpus, true>      -> cas_sync<ngpus, true, false>
+// ===========================================================================
+
+template <typename T, int ngpus, bool is_broadcast_reg_outptr = false>
+__global__ void __launch_bounds__(512, 1) cross_device_reduce_1stage_cas(
+    RankData* _input_dp,
+    RankData* _output_dp,
+    RankSignals sg,
+    Signal* self_sg,
+    uint32_t* const* __restrict__ peerFlags,
+    T* __restrict__ result,
+    int rank,
+    int size)
+{
+    constexpr int pack_size = 16 / sizeof(T);
+    using P                 = typename opus::vector_t<T, pack_size>;
+    using A                 = typename opus::vector_t<opus::fp32_t, pack_size>;
+
+    constexpr int tnum_gpu = THREAD_NUM / ngpus;
+    auto dp     = *_input_dp;
+    int warp_id = threadIdx.x / tnum_gpu;
+    int lane_id = threadIdx.x % tnum_gpu;
+
+    __shared__ P tmp_smem[2][tnum_gpu * ngpus];
+
+    const int step  = gridDim.x * tnum_gpu;
+    const int start = blockIdx.x * tnum_gpu + lane_id;
+
+    cas_sync<ngpus, false, true>(peerFlags, rank);
+
+    const int first = blockIdx.x * tnum_gpu;
+    int iters       = 0;
+    {
+        int rem = size - first;
+        iters   = rem > 0 ? (rem + step - 1) / step : 0;
+    }
+
+    int buf  = 0;
+    int idx0 = start;
+
+    if(idx0 < size)
+    {
+        P val                                       = ((const P**)&dp.ptrs[0])[warp_id][idx0];
+        tmp_smem[buf][warp_id * tnum_gpu + lane_id] = val;
+    }
+    __syncthreads();
+
+    for(int it = 0; it < iters; ++it)
+    {
+        const int cur_idx  = idx0 + it * step;
+        const int next_idx = cur_idx + step;
+        const int next_buf = buf ^ 1;
+
+        if(warp_id == 0 && cur_idx < size)
+        {
+            P v0 = tmp_smem[buf][0 * tnum_gpu + lane_id];
+
+            A acc;
+#pragma unroll
+            for(int j = 0; j < pack_size; ++j)
+                acc[j] = upcast_s(v0[j]);
+
+#pragma unroll
+            for(int g = 1; g < ngpus; ++g)
+            {
+                P vg = tmp_smem[buf][g * tnum_gpu + lane_id];
+#pragma unroll
+                for(int j = 0; j < pack_size; ++j)
+                    acc[j] += upcast_s(vg[j]);
+            }
+
+            P out;
+#pragma unroll
+            for(int j = 0; j < pack_size; ++j)
+                out[j] = downcast_s<T>(acc[j]);
+
+            ((P*)result)[cur_idx] = out;
+        }
+
+        if(next_idx < size)
+        {
+            P nxt = ((const P**)&dp.ptrs[0])[warp_id][next_idx];
+            tmp_smem[next_buf][warp_id * tnum_gpu + lane_id] = nxt;
+        }
+
+        __syncthreads();
+
+        buf = next_buf;
+    }
+    cas_sync<ngpus, true, false>(peerFlags, rank);
+}
+
+template <typename T, int ngpus, bool is_broadcast_reg_outptr = false>
+__global__ void __launch_bounds__(512, 1) cross_device_reduce_2stage_cas(
+    RankData* _input_dp,
+    RankData* _output_dp,
+    RankSignals sg,
+    Signal* self_sg,
+    uint32_t* const* __restrict__ peerFlags,
+    T* __restrict__ result,
+    int rank,
+    int size)
+{
+    constexpr int pack_size = 16 / sizeof(T);
+    constexpr int tnum_gpu  = THREAD_NUM / ngpus;
+    using P                 = typename opus::vector_t<T, pack_size>;
+    using A                 = typename opus::vector_t<opus::fp32_t, pack_size>;
+    int warp_id             = threadIdx.x / tnum_gpu;
+    int lane_id             = threadIdx.x % tnum_gpu;
+    int tid                 = blockIdx.x * tnum_gpu + lane_id;
+    int stride              = gridDim.x * tnum_gpu;
+    int part                = size / ngpus;
+    int start               = rank * part;
+    int end                 = rank == ngpus - 1 ? size : start + part;
+    int largest_part        = part + size % ngpus;
+    __shared__ T tmp_smem[tnum_gpu * ngpus * pack_size];
+    const P* ptrs[ngpus];
+    P* tmps[ngpus];
+#pragma unroll
+    for(int i = 0; i < ngpus; i++)
+    {
+        int target = (rank + i) % ngpus;
+        ptrs[i]    = (const P*)_input_dp->ptrs[target];
+        tmps[i]    = get_tmp_buf<P>(sg.signals[target]);
+    }
+    auto tmp_out = tmps[0];
+    cas_sync<ngpus, false, true>(peerFlags, rank);
+    // stage 1: reduce scatter
+    for(int idx = start + tid; idx < end; idx += stride)
+    {
+        *(reinterpret_cast<P*>(&tmp_smem[0]) + threadIdx.x) = ptrs[warp_id][idx];
+        __syncthreads();
+        if(warp_id == 0)
+        {
+            A add_reg;
+#pragma unroll
+            for(int i = 0; i < pack_size; ++i)
+            {
+                add_reg[i] = upcast_s(tmp_smem[pack_size * threadIdx.x + i]);
+            }
+            constexpr int smem_gpu_loop_stride = tnum_gpu * pack_size;
+#pragma unroll
+            for(int i = 1; i < ngpus; ++i)
+            {
+#pragma unroll
+                for(int j = 0; j < pack_size; ++j)
+                {
+                    add_reg[j] +=
+                        upcast_s(tmp_smem[i * smem_gpu_loop_stride + pack_size * threadIdx.x + j]);
+                }
+            }
+            P write_reg;
+#pragma unroll
+            for(int i = 0; i < pack_size; ++i)
+            {
+                write_reg[i] = downcast_s<T>(add_reg[i]);
+            }
+            tmp_out[idx - start] = write_reg;
+        }
+        __syncthreads();
+    }
+    cas_sync<ngpus, true, true>(peerFlags, rank);
+
+    // stage 2: allgather
+    for(int idx = tid; idx < largest_part; idx += stride)
+    {
+        int dst_idx           = (warp_id + rank) % ngpus * part + idx;
+        ((P*)result)[dst_idx] = tmps[warp_id][idx];
+    }
+}
+
+template <typename T, int ngpus, bool is_broadcast_reg_outptr = false>
+__global__ void __launch_bounds__(512, 1) cross_device_reduce_2stage_naive_cas(
+    RankData* _input_dp,
+    RankData* _output_dp,
+    RankSignals sg,
+    Signal* self_sg,
+    uint32_t* const* __restrict__ peerFlags,
+    T* __restrict__ result,
+    int rank,
+    int size)
+{
+    constexpr int pack_size = 16 / sizeof(T);
+    int tid                 = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride              = gridDim.x * blockDim.x;
+    using P                 = typename opus::vector_t<T, pack_size>;
+    using A                 = typename opus::vector_t<opus::fp32_t, pack_size>;
+    int part                = size / ngpus;
+    int start               = rank * part;
+    int end                 = rank == ngpus - 1 ? size : start + part;
+    int largest_part        = part + size % ngpus;
+    const P* ptrs[ngpus];
+    P* tmps[ngpus];
+#pragma unroll
+    for(int i = 0; i < ngpus; i++)
+    {
+        int target = (rank + i) % ngpus;
+        ptrs[i]    = (const P*)_input_dp->ptrs[target];
+        tmps[i]    = get_tmp_buf<P>(sg.signals[target]);
+    }
+    auto tmp_out = tmps[0];
+    cas_sync<ngpus, false, true>(peerFlags, rank);
+    // stage 1: reduce scatter
+    for(int idx = start + tid; idx < end; idx += stride)
+    {
+        tmp_out[idx - start] = packed_reduce<P, ngpus, A>(ptrs, idx);
+    }
+    cas_sync<ngpus, true, true>(peerFlags, rank);
+
+    // stage 2: allgather
+    for(int idx = tid; idx < largest_part; idx += stride)
+    {
+#pragma unroll
+        for(int i = 0; i < ngpus; i++)
+        {
+            int gather_from_rank = ((rank + i) % ngpus);
+            if(gather_from_rank == ngpus - 1 || idx < part)
+            {
+                int dst_idx           = gather_from_rank * part + idx;
+                ((P*)result)[dst_idx] = tmps[i][idx];
+            }
+        }
+    }
+}
+
+template <typename T, int ngpus, bool is_broadcast_reg_outptr = false>
+__global__ void __launch_bounds__(512, 1)
+    cross_device_reduce_2stage_write_mode_cas(RankData* _input_dp,
+                                              RankData* _output_dp,
+                                              RankSignals sg,
+                                              Signal* self_sg,
+                                              uint32_t* const* __restrict__ peerFlags,
+                                              T* __restrict__ result,
+                                              int rank,
+                                              int size)
+{
+    constexpr int pack_size = 16 / sizeof(T);
+    constexpr int tnum_gpu  = THREAD_NUM / ngpus;
+    using P                 = typename opus::vector_t<T, pack_size>;
+    using A                 = typename opus::vector_t<opus::fp32_t, pack_size>;
+    __shared__ T tmp_smem[tnum_gpu * ngpus * pack_size];
+    __shared__ T res_smem[tnum_gpu * pack_size];
+    int warp_id = threadIdx.x / tnum_gpu;
+    int lane_id = threadIdx.x % tnum_gpu;
+    int tid     = blockIdx.x * tnum_gpu + lane_id;
+    int stride  = gridDim.x * tnum_gpu;
+    int part    = size / ngpus;
+    P* output_ptrs[ngpus];
+    P* tmps[ngpus];
+#pragma unroll
+    for(int i = 0; i < ngpus; i++)
+    {
+        tmps[i] = get_tmp_buf<P>(sg.signals[i]);
+    }
+    if(is_broadcast_reg_outptr)
+    {
+#pragma unroll
+        for(int i = 0; i < ngpus; i++)
+        {
+            output_ptrs[i] = (P*)_output_dp->ptrs[i];
+        }
+    }
+    const P* input_ptr = (const P*)_input_dp->ptrs[rank];
+    auto tmp_out       = tmps[rank];
+    int stage3_offset  = size;
+
+    // stage1: write local rank data to remote rank
+    int start = warp_id * part;
+    int end   = warp_id == ngpus - 1 ? size : start + part;
+    for(int idx = start + tid; idx < end; idx += stride)
+    {
+        tmps[warp_id][rank * part + idx - start] = input_ptr[idx];
+    }
+    cas_sync<ngpus, true, true>(peerFlags, rank);
+
+    // stage 2: reduce scatter & write result to remote rank
+    end = rank != ngpus - 1 ? part : size - part * (ngpus - 1);
+    for(int idx = tid; idx < end; idx += stride)
+    {
+        *(reinterpret_cast<P*>(&tmp_smem[0]) + threadIdx.x) = tmp_out[warp_id * part + idx];
+        __syncthreads();
+        if(warp_id == 0)
+        {
+            A add_reg;
+#pragma unroll
+            for(int i = 0; i < pack_size; ++i)
+            {
+                add_reg[i] = upcast_s(tmp_smem[pack_size * threadIdx.x + i]);
+            }
+            constexpr int smem_gpu_loop_stride = tnum_gpu * pack_size;
+#pragma unroll
+            for(int i = 1; i < ngpus; ++i)
+            {
+#pragma unroll
+                for(int j = 0; j < pack_size; ++j)
+                {
+                    add_reg[j] +=
+                        upcast_s(tmp_smem[i * smem_gpu_loop_stride + pack_size * threadIdx.x + j]);
+                }
+            }
+            P write_reg;
+#pragma unroll
+            for(int i = 0; i < pack_size; ++i)
+            {
+                write_reg[i] = downcast_s<T>(add_reg[i]);
+            }
+            *(reinterpret_cast<P*>(&res_smem[0]) + lane_id) = write_reg;
+        }
+        __syncthreads();
+        // send data to remote rank
+        if(is_broadcast_reg_outptr)
+        {
+            P temp_val    = *(reinterpret_cast<P*>(&res_smem[0]) + lane_id);
+            auto src_addr = (reinterpret_cast<int*>(&temp_val));
+            auto dst_addr = (reinterpret_cast<int*>(&output_ptrs[warp_id][rank * part + idx]));
+            __builtin_nontemporal_store(*src_addr, dst_addr);
+            __builtin_nontemporal_store(*(src_addr + 1), dst_addr + 1);
+            __builtin_nontemporal_store(*(src_addr + 2), dst_addr + 2);
+            __builtin_nontemporal_store(*(src_addr + 3), dst_addr + 3);
+        }
+        else
+        {
+            tmps[warp_id][rank * part + idx + stage3_offset] =
+                *(reinterpret_cast<P*>(&res_smem[0]) + lane_id);
+        }
+    }
+    cas_sync<ngpus, true, true>(peerFlags, rank);
 
     if(!is_broadcast_reg_outptr)
     {
@@ -3355,6 +4205,21 @@ class CustomAllreduce
     // a map from IPC handles to opened IPC pointers
     std::map<IPC_KEY, char*> ipc_handles_;
 
+    // CAS barrier: per-rank flag buffer for CAS-based putFlag/waitFlag sync.
+    // Each rank allocates flags[kMaxBlocks * kCasMaxRanks], shared via IPC.
+    void* d_cas_flags_      = nullptr; // this rank's flag buffer
+    void** d_cas_peer_flags_ = nullptr; // device table of all ranks' flag ptrs
+
+    // LL POC: independently-allocated staging scratch for the LL kernel.
+    void*     d_ll_poc_scratch_     = nullptr; // this rank's scratch buffer
+    void**    d_ll_poc_peers_       = nullptr; // device table of per-rank scratch bases
+    uint32_t* d_ll_poc_block_flags_ = nullptr; // per-block epoch array[kMaxBlocks]
+
+    // LL128 16lane-pair: independent scratch / peer table / epoch flags.
+    void*     d_ll128_scratch_   = nullptr; // this rank's LL128 scratch buffer
+    void**    d_ll128_peers_     = nullptr; // device table of per-rank scratch bases
+    uint32_t* d_ll128_epoch_dev_ = nullptr; // per-block epoch array[kLL128MaxBlocks]
+
     template <typename T>
     T* local_tmp_reduced_ptr() const
     {
@@ -3413,6 +4278,141 @@ class CustomAllreduce
             it->second = ipc_ptr;
         }
         return it->second;
+    }
+
+    // CAS barrier flag buffer allocation and peer table init.
+    void* alloc_cas_flags_()
+    {
+        if(!d_cas_flags_)
+        {
+            size_t flagSz = (size_t)kMaxBlocks * kCasMaxRanks * sizeof(uint32_t);
+            HIP_CALL(hipExtMallocWithFlags(&d_cas_flags_, flagSz, hipDeviceMallocUncached));
+            HIP_CALL(hipMemset(d_cas_flags_, 0, flagSz));
+        }
+        return d_cas_flags_;
+    }
+
+    void init_cas_peers_(const std::vector<int64_t>& all_ptrs)
+    {
+        if(d_cas_peer_flags_)
+            return;
+        alloc_cas_flags_();
+        std::vector<void*> peers(world_size_);
+        for(int i = 0; i < world_size_; ++i)
+            peers[i] = (i != rank_) ? (void*)all_ptrs[i] : d_cas_flags_;
+        HIP_CALL(hipMalloc(&d_cas_peer_flags_, sizeof(void*) * world_size_));
+        HIP_CALL(hipMemcpy(d_cas_peer_flags_, peers.data(),
+                           sizeof(void*) * world_size_, hipMemcpyHostToDevice));
+    }
+
+    void init_cas_peers_ipc_(const hipIpcMemHandle_t* handles, const int64_t* offsets)
+    {
+        if(d_cas_peer_flags_)
+            return;
+        alloc_cas_flags_();
+        std::vector<void*> peers(world_size_);
+        for(int i = 0; i < world_size_; ++i)
+        {
+            if(i != rank_)
+            {
+                char* handle = open_ipc_handle((void*)&handles[i]);
+                handle += offsets[i];
+                peers[i] = handle;
+            }
+            else
+            {
+                peers[i] = d_cas_flags_;
+            }
+        }
+        HIP_CALL(hipMalloc(&d_cas_peer_flags_, sizeof(void*) * world_size_));
+        HIP_CALL(hipMemcpy(d_cas_peer_flags_, peers.data(),
+                           sizeof(void*) * world_size_, hipMemcpyHostToDevice));
+    }
+
+    // LL POC: independent scratch alloc + peer table init (IPC).
+    void* alloc_ll_poc_scratch_()
+    {
+        if(!d_ll_poc_scratch_)
+        {
+            size_t scratchSz = llPocScratchBytes(world_size_);
+            HIP_CALL(hipExtMallocWithFlags(&d_ll_poc_scratch_, scratchSz,
+                                           hipDeviceMallocUncached));
+            HIP_CALL(hipMemset(d_ll_poc_scratch_, 0, scratchSz));
+
+            HIP_CALL(hipExtMallocWithFlags((void**)&d_ll_poc_block_flags_,
+                                           sizeof(uint32_t) * kMaxBlocks,
+                                           hipDeviceMallocUncached));
+            HIP_CALL(hipMemset(d_ll_poc_block_flags_, 0,
+                               sizeof(uint32_t) * kMaxBlocks));
+        }
+        return d_ll_poc_scratch_;
+    }
+
+    void init_ll_poc_peers_ipc_(const hipIpcMemHandle_t* handles, const int64_t* offsets)
+    {
+        if(d_ll_poc_peers_)
+            return;
+        alloc_ll_poc_scratch_();
+        std::vector<void*> peers(world_size_);
+        for(int i = 0; i < world_size_; ++i)
+        {
+            if(i != rank_)
+            {
+                char* handle = open_ipc_handle((void*)&handles[i]);
+                handle += offsets[i];
+                peers[i] = handle;
+            }
+            else
+            {
+                peers[i] = d_ll_poc_scratch_;
+            }
+        }
+        HIP_CALL(hipMalloc(&d_ll_poc_peers_, sizeof(void*) * world_size_));
+        HIP_CALL(hipMemcpy(d_ll_poc_peers_, peers.data(),
+                           sizeof(void*) * world_size_, hipMemcpyHostToDevice));
+    }
+
+    // LL128 16lane: independent scratch alloc + peer table init (IPC).
+    void* alloc_ll128_scratch_()
+    {
+        if(!d_ll128_scratch_)
+        {
+            size_t scratchSz = ll128ScratchBytes(world_size_);
+            HIP_CALL(hipExtMallocWithFlags(&d_ll128_scratch_, scratchSz,
+                                           hipDeviceMallocUncached));
+            HIP_CALL(hipMemset(d_ll128_scratch_, 0, scratchSz));
+
+            HIP_CALL(hipExtMallocWithFlags((void**)&d_ll128_epoch_dev_,
+                                           sizeof(uint32_t) * kLL128MaxBlocks,
+                                           hipDeviceMallocUncached));
+            HIP_CALL(hipMemset(d_ll128_epoch_dev_, 0,
+                               sizeof(uint32_t) * kLL128MaxBlocks));
+        }
+        return d_ll128_scratch_;
+    }
+
+    void init_ll128_peers_ipc_(const hipIpcMemHandle_t* handles, const int64_t* offsets)
+    {
+        if(d_ll128_peers_)
+            return;
+        alloc_ll128_scratch_();
+        std::vector<void*> peers(world_size_);
+        for(int i = 0; i < world_size_; ++i)
+        {
+            if(i != rank_)
+            {
+                char* handle = open_ipc_handle((void*)&handles[i]);
+                handle += offsets[i];
+                peers[i] = handle;
+            }
+            else
+            {
+                peers[i] = d_ll128_scratch_;
+            }
+        }
+        HIP_CALL(hipMalloc(&d_ll128_peers_, sizeof(void*) * world_size_));
+        HIP_CALL(hipMemcpy(d_ll128_peers_, peers.data(),
+                           sizeof(void*) * world_size_, hipMemcpyHostToDevice));
     }
 
     std::pair<std::vector<uint8_t>, std::vector<int64_t>> get_graph_buffer_ipc_meta()
@@ -3895,6 +4895,276 @@ class CustomAllreduce
 #undef REDUCE_CASE
 #undef KL
 }
+
+    // CAS-sync all-reduce. Dispatch logic is identical to allreduce()'s
+    // use_new path (same call_1stage/call_2stage/use_write_mode/blocks
+    // selection), but launches the _cas kernel variants which replace
+    // start_sync/end_sync with cas_sync and take the CAS flag table.
+    template <typename T>
+    void allreduce_cas(hipStream_t stream,
+                       T* input,
+                       T* output,
+                       int size,
+                       bool is_broadcast_reg_outptr = false,
+                       int threads     = 512,
+                       int block_limit = 16)
+    {
+        auto d = 16 / sizeof(T);
+        if(size % d != 0)
+            throw std::runtime_error(
+                "custom allreduce currently requires input length to be multiple of " +
+                std::to_string(d));
+        if(block_limit > kMaxBlocks)
+            throw std::runtime_error("max supported block limit is " +
+                                     std::to_string(kMaxBlocks) + ". Got " +
+                                     std::to_string(block_limit));
+        if(!d_cas_peer_flags_)
+            throw std::runtime_error(
+                "allreduce_cas: CAS flag table not initialised. "
+                "Call alloc_cas_flags + init_cas_peers before use.");
+
+        RankData* input_ptrs  = get_buffer_RD(stream, input);
+        RankData* output_ptrs = nullptr;
+        if(is_broadcast_reg_outptr)
+        {
+            output_ptrs = get_output_buffer_RD(stream, output);
+        }
+
+        auto bytes = size * sizeof(T);
+        size /= d;
+
+        uint32_t* const* flags = reinterpret_cast<uint32_t* const*>(d_cas_peer_flags_);
+
+        hipDevice_t dev;
+        hipDeviceProp_t dev_prop;
+        hipGetDevice(&dev);
+        hipGetDeviceProperties(&dev_prop, dev);
+        std::string arch    = dev_prop.gcnArchName;
+        bool use_write_mode = false;
+
+        int blocks       = 16;
+        bool call_1stage = false;
+        bool call_2stage = false;
+        if(world_size_ == 2)
+        {
+            call_1stage = true;
+        }
+        else if(full_nvlink_)
+        {
+            if((world_size_ <= 4 && bytes < 160 * 1024) || (world_size_ <= 8 && bytes < 80 * 1024))
+            {
+                call_1stage = true;
+            }
+            else
+            {
+                call_2stage = true;
+            }
+        }
+        if(call_1stage)
+        {
+            blocks = std::min(kMaxBlocks,
+                              (size + (threads / world_size_) - 1) / (threads / world_size_));
+        }
+        else if(call_2stage)
+        {
+            blocks = std::min(kMaxBlocks,
+                              (size / world_size_ + (threads / world_size_) - 1) /
+                                  (threads / world_size_));
+            if(world_size_ == 8 && bytes > 512 * 4096 * 2 &&
+               arch.find("gfx942") != std::string::npos)
+            {
+                use_write_mode = true;
+            }
+        }
+
+#define KL_CAS(ngpus, name)                                                          \
+    do                                                                               \
+    {                                                                                \
+        if(is_broadcast_reg_outptr)                                                  \
+        {                                                                            \
+            name<T, ngpus, true><<<blocks, threads, 0, stream>>>(                    \
+                input_ptrs, output_ptrs, sg_, self_sg_, flags, output, rank_, size); \
+        }                                                                            \
+        else                                                                         \
+        {                                                                            \
+            name<T, ngpus, false><<<blocks, threads, 0, stream>>>(                   \
+                input_ptrs, output_ptrs, sg_, self_sg_, flags, output, rank_, size); \
+        }                                                                            \
+    } while(0)
+
+#define DISPATCH_REDUCE_CAS(ngpus, name)                  \
+    do                                                    \
+    {                                                     \
+        if(bytes % (ngpus * 16) == 0 && world_size_ != 6) \
+        {                                                 \
+            if(use_write_mode)                            \
+            {                                             \
+                KL_CAS(ngpus, name##_write_mode_cas);     \
+            }                                             \
+            else                                          \
+            {                                             \
+                KL_CAS(ngpus, name##_cas);                \
+            }                                             \
+        }                                                 \
+        else                                              \
+        {                                                 \
+            KL_CAS(ngpus, name##_naive_cas);              \
+        }                                                 \
+    } while(0)
+
+#define REDUCE_CASE_CAS(ngpus)                                    \
+    case ngpus: {                                                 \
+        if(call_1stage)                                           \
+        {                                                         \
+            KL_CAS(ngpus, cross_device_reduce_1stage_cas);        \
+        }                                                         \
+        else if(call_2stage)                                      \
+        {                                                         \
+            DISPATCH_REDUCE_CAS(ngpus, cross_device_reduce_2stage); \
+        }                                                         \
+        break;                                                   \
+    }
+
+        switch(world_size_)
+        {
+            REDUCE_CASE_CAS(2)
+            REDUCE_CASE_CAS(4)
+            REDUCE_CASE_CAS(6)
+            REDUCE_CASE_CAS(8)
+        default:
+            throw std::runtime_error(
+                "custom allreduce only supports num gpus in (2,4,6,8). Actual num "
+                "gpus = " +
+                std::to_string(world_size_));
+        }
+#undef REDUCE_CASE_CAS
+#undef DISPATCH_REDUCE_CAS
+#undef KL_CAS
+    }
+
+    // LL 1-shot all-reduce (flag-in-data, no grid barrier). Uses the
+    // independently-allocated POC scratch. gfx9 port of allreduce_ll_poc.
+    template <typename T>
+    void allreduce_ll_poc(hipStream_t stream, const T* input, T* output,
+                          int numel, int threads_per_block = 256)
+    {
+        if(!d_ll_poc_peers_)
+            throw std::runtime_error(
+                "allreduce_ll_poc: LL POC peer table not initialised. "
+                "Call alloc_ll_poc_scratch + init_ll_poc_peers_ipc before use.");
+
+        const size_t bytes = (size_t)numel * sizeof(T);
+        if(bytes % 8 != 0)
+            throw std::runtime_error(
+                "allreduce_ll_poc: byte count must be a multiple of 8");
+        const size_t nPk     = bytes >> 3;
+        const size_t slotCap = llPocSlotCapPk();
+
+        if(nPk > slotCap)
+            throw std::runtime_error(
+                "allreduce_ll_poc: packet count exceeds scratch slot capacity");
+
+        int blocks = std::min<int>(kMaxBlocks,
+                                   (int)((nPk + threads_per_block - 1) / threads_per_block));
+        if(blocks < 1)
+            blocks = 1;
+
+        T* const* peers = reinterpret_cast<T* const*>(d_ll_poc_peers_);
+
+#define LAUNCH_LL_POC(NGPUS, BS)                                             \
+    ar_ll_gfx9<T, NGPUS, BS><<<blocks, BS, 0, stream>>>(                    \
+        peers, output, input, nPk, rank_, d_ll_poc_block_flags_, slotCap)
+
+#define DISPATCH_LL_POC_BS(NGPUS)                                            \
+    switch(threads_per_block) {                                              \
+    case 256:  LAUNCH_LL_POC(NGPUS, 256);  break;                           \
+    case 512:  LAUNCH_LL_POC(NGPUS, 512);  break;                           \
+    case 1024: LAUNCH_LL_POC(NGPUS, 1024); break;                           \
+    default:                                                                 \
+        throw std::invalid_argument(                                         \
+            "allreduce_ll_poc: threads_per_block must be 256, 512 or 1024"); \
+    }
+
+        switch(world_size_)
+        {
+        case 2: DISPATCH_LL_POC_BS(2); break;
+        case 4: DISPATCH_LL_POC_BS(4); break;
+        case 8: DISPATCH_LL_POC_BS(8); break;
+        default:
+            throw std::runtime_error(
+                "allreduce_ll_poc only supports world_size in (2,4,8). Actual = " +
+                std::to_string(world_size_));
+        }
+
+#undef DISPATCH_LL_POC_BS
+#undef LAUNCH_LL_POC
+    }
+
+    // LL128 16lane-pair 1-shot all-reduce (flag-in-data, no grid barrier).
+    // gfx9 port of allreduce_ll128v_16lane_pair.
+    template <typename T>
+    void allreduce_ll128v_16lane_pair(hipStream_t stream, const T* input,
+                                      T* output, int numel,
+                                      int threads_per_block = 1024)
+    {
+        if(!d_ll128_peers_)
+            throw std::runtime_error(
+                "allreduce_ll128v_16lane_pair: LL128 peer table not initialised. "
+                "Call alloc_ll128_scratch + init_ll128_peers_ipc before use.");
+
+        const size_t count = (size_t)numel;
+        const size_t bytes = count * sizeof(T);
+        if(bytes % 8 != 0)
+            throw std::runtime_error(
+                "allreduce_ll128v_16lane_pair: byte count must be a multiple of 8");
+        if(bytes > ll128ScratchCapBytes())
+            throw std::runtime_error(
+                "allreduce_ll128v_16lane_pair: message " + std::to_string(bytes) +
+                "B exceeds scratch cap " + std::to_string(ll128ScratchCapBytes()) +
+                "B (set AITER_LL128_SCRATCH_CAP_MB to increase)");
+
+        const size_t nWords          = bytes >> 3;
+        const size_t numLines        = ll128NumLines(nWords);
+        const size_t slotStrideLines = numLines; // compact per-call layout
+
+        const int groups = threads_per_block / kLL128Lanes;
+        int       blocks = std::min<int>(kLL128MaxBlocks,
+                                   (int)((numLines + groups - 1) / groups));
+        if(blocks < 1)
+            blocks = 1;
+
+        T* const* peers = reinterpret_cast<T* const*>(d_ll128_peers_);
+
+#define LAUNCH_LL128_16LP(NGPUS, BS)                                         \
+    ar_ll128v_16lane_pair_gfx9<T, NGPUS, BS><<<blocks, BS, 0, stream>>>(     \
+        peers, output, input, count, rank_,                                  \
+        d_ll128_epoch_dev_, kLL128MaxBlocks, slotStrideLines)
+
+#define DISPATCH_LL128_16LP_BS(NGPUS)                                        \
+    switch(threads_per_block) {                                              \
+    case 256:  LAUNCH_LL128_16LP(NGPUS, 256);  break;                       \
+    case 512:  LAUNCH_LL128_16LP(NGPUS, 512);  break;                       \
+    case 1024: LAUNCH_LL128_16LP(NGPUS, 1024); break;                       \
+    default:                                                                 \
+        throw std::invalid_argument(                                         \
+            "allreduce_ll128v_16lane_pair: threads_per_block must be 256, 512 or 1024"); \
+    }
+
+        switch(world_size_)
+        {
+        case 2: DISPATCH_LL128_16LP_BS(2); break;
+        case 4: DISPATCH_LL128_16LP_BS(4); break;
+        case 8: DISPATCH_LL128_16LP_BS(8); break;
+        default:
+            throw std::runtime_error(
+                "allreduce_ll128v_16lane_pair only supports world_size in (2,4,8). "
+                "Actual = " +
+                std::to_string(world_size_));
+        }
+
+#undef DISPATCH_LL128_16LP_BS
+#undef LAUNCH_LL128_16LP
+    }
 
 // reduce_scatter dispatch. Python wrapper is responsible for:
 //   - normalizing dim < 0
@@ -4884,6 +6154,22 @@ void dispatchAllReduceMhcPostSplit(hipStream_t stream,
     {
         HIP_CALL(hipIpcCloseMemHandle(ptr));
     }
+    if(d_cas_flags_)
+        (void)hipFree(d_cas_flags_);
+    if(d_cas_peer_flags_)
+        (void)hipFree(d_cas_peer_flags_);
+    if(d_ll_poc_scratch_)
+        (void)hipFree(d_ll_poc_scratch_);
+    if(d_ll_poc_peers_)
+        (void)hipFree(d_ll_poc_peers_);
+    if(d_ll_poc_block_flags_)
+        (void)hipFree(d_ll_poc_block_flags_);
+    if(d_ll128_scratch_)
+        (void)hipFree(d_ll128_scratch_);
+    if(d_ll128_peers_)
+        (void)hipFree(d_ll128_peers_);
+    if(d_ll128_epoch_dev_)
+        (void)hipFree(d_ll128_epoch_dev_);
 }
 };
 /**
