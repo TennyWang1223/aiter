@@ -1282,6 +1282,29 @@ class CustomAllreduce:
         ops.all_reduce_ll128_16lane(self._ptr, inp, out, threads_per_block)
         return out
 
+    def all_reduce_ll128_16lane_split(
+        self,
+        inp: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        threads_per_block: int = 512,
+    ):
+        """Out-of-place LL128 16lane-pair 1-shot all reduce, producer/consumer
+        SPLIT variant (gfx9 only, overlap POC).
+
+        Same flag-in-data LL128 protocol and scratch as
+        all_reduce_ll128_16lane, but each block is halved at a wave boundary:
+        the first half only publishes (remote stores, XGMI-out) and the second
+        half only polls its own scratch and reduces (local reads). This lets the
+        SQ overlap publish and reduce on a single CU. inp is only accessed
+        locally, so it needs no IPC registration.
+        """
+        if out is None:
+            out = torch.empty_like(inp)
+        assert is_weak_contiguous(out), "output tensor is not weak-contiguous"
+        ops.all_reduce_ll128_16lane_split(self._ptr, inp, out, threads_per_block)
+        return out
+
     def custom_all_reduce(
         self, input: torch.Tensor, use_new: bool = True, open_fp8_quant: bool = False
     ) -> torch.Tensor | None:

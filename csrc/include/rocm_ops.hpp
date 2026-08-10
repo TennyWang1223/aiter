@@ -534,6 +534,12 @@ namespace py = pybind11;
           py::arg("inp"),                                                                      \
           py::arg("out"),                                                                      \
           py::arg("threads_per_block") = 1024);                                                \
+    m.def("all_reduce_ll128_16lane_split",                                                     \
+          &aiter::all_reduce_ll128_16lane_split,                                               \
+          py::arg("_fa"),                                                                      \
+          py::arg("inp"),                                                                      \
+          py::arg("out"),                                                                      \
+          py::arg("threads_per_block") = 512);                                                 \
     m.def("reduce_scatter",                                                                    \
           &aiter::reduce_scatter,                                                              \
           py::arg("_fa"),                                                                      \

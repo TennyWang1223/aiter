@@ -543,7 +543,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) ar_ll_gfx9(
 // double-buffered scratch model as ar_ll_gfx9 above; only the line geometry
 // (128B / 16 lanes) and the paired-b128 access pattern differ.
 
-constexpr int    kLL128MaxBlocks = 256;
+constexpr int    kLL128MaxBlocks = 80;
 constexpr int    kLL128LineElems = 16;
 constexpr int    kLL128DataElems = 15;
 constexpr int    kLL128FlagElem  = 15;
@@ -757,6 +757,189 @@ __global__ void __launch_bounds__(BLOCK_SIZE) ar_ll128v_16lane_pair_gfx9(
     }
 
     ll128EpochEnd(epochDev, flatBlockId, total, epochLen, flag);
+}
+
+// ---------------------------------------------------------------------------
+// LL128 16-lane-pair, PRODUCER/CONSUMER SPLIT (block halved) — overlap POC.
+// ---------------------------------------------------------------------------
+// Motivation (gfx942 / CDNA3): a remote (XGMI) store and a local poll-load both
+// traverse the same per-CU TA/TD VMEM pipeline, and the TCC->GMI direction has
+// only 64 write credits. When a CU runs the monolithic ar_ll128v_16lane_pair,
+// it first drains ALL its remote stores (phase 1) and only then starts polling
+// local scratch (phase 2); while phase-1 stores are in flight on XGMI, the CU's
+// VMEM pipe is stalled on GMI-credit backpressure and does no useful reduce.
+//
+// This variant splits each block in half at a wave boundary:
+//   * first  half (threadIdx.x <  blockDim.x/2) = PRODUCERS -> phase 1 only
+//                  (remote stores into peers' scratch; XGMI OUT direction)
+//   * second half (threadIdx.x >= blockDim.x/2) = CONSUMERS -> phase 2 only
+//                  (poll OWN scratch, which peers write; LOCAL reads, no XGMI)
+// Both halves stride over the SAME set of lines. Cross-GPU handoff is via the
+// flag-in-data (word 15), exactly as the monolithic kernel — so the two halves
+// need NO intra-block barrier. The SQ can now interleave the consumer half's
+// fast local poll-loads into the bubbles the producer half's XGMI stores create,
+// overlapping publish and reduce on one CU.
+//
+// Correctness note: consumers read peers' contributions from peerScratch[self]
+// (filled by remote GPUs) and their own contribution from sendbuff (local).
+// Producers never touch recvbuff; consumers never issue remote stores. The per-
+// block epoch flag is bumped once (threadIdx.x==0) and shared by both halves,
+// so the bank parity and flag value match across the split.
+template <typename T, int ngpus, int BLOCK_SIZE = 512>
+__global__ void __launch_bounds__(BLOCK_SIZE) ar_ll128v_16lane_pair_split_gfx9(
+    T* const* __restrict__ peerScratch,
+    T* __restrict__ recvbuff,
+    const T* __restrict__ sendbuff,
+    size_t count,
+    int selfRank,
+    uint32_t* __restrict__ epochDev,
+    int epochLen,
+    size_t slotStrideLines)
+{
+    const size_t bytes    = count * sizeof(T);
+    const size_t nWords   = bytes >> 3;
+    const size_t numLines = ll128NumLines(nWords);
+    const size_t slot     = slotStrideLines;
+
+    const int flatBlockId = blockIdx.x;
+    const int total       = gridDim.x;
+    __shared__ uint32_t s_flag;
+    const uint32_t flag            = ll128EpochBegin(epochDev, flatBlockId, s_flag);
+    const size_t   bankOffsetLines = (size_t)(flag & 1u) * (size_t)ngpus * slot;
+
+    const int halfThreads = BLOCK_SIZE / 2;
+    const bool isProducer = threadIdx.x < halfThreads;
+    // thread index within this half; lane/group are computed against the half.
+    const int  tHalf      = isProducer ? threadIdx.x : (threadIdx.x - halfThreads);
+    const int  lane       = tHalf % kLL128Lanes;
+    const int  group      = tHalf / kLL128Lanes;
+    const int  halfGroups = halfThreads / kLL128Lanes;
+    const size_t groupBase   = (size_t)blockIdx.x * (size_t)halfGroups + (size_t)group;
+    const size_t groupStride = (size_t)gridDim.x * (size_t)halfGroups;
+
+    const uint64_t* sw   = reinterpret_cast<const uint64_t*>(sendbuff);
+    uint64_t*       outW = reinterpret_cast<uint64_t*>(recvbuff);
+
+    if(isProducer)
+    {
+        // ---- PRODUCER half: publish via paired b128 (phase 1 only) ----
+        const bool isEven   = (lane & 1) == 0;
+        const int  pairBase = lane & ~1;
+        for(size_t ln = groupBase; ln < numLines; ln += groupStride)
+        {
+            const size_t base  = ln * (size_t)kLL128DataElems;
+            uint64_t     myVal = 0ull;
+            if(lane < kLL128DataElems)
+            {
+                const size_t e = base + (size_t)lane;
+                myVal          = (e < nWords) ? sw[e] : 0ull;
+            }
+            if(lane == kLL128FlagElem)
+                myVal = (uint64_t)flag;
+
+            uint32_t myLo  = (uint32_t)myVal;
+            uint32_t myHi  = (uint32_t)(myVal >> 32);
+            uint32_t oddLo = __shfl(myLo, lane | 1, kLL128Lanes);
+            uint32_t oddHi = __shfl(myHi, lane | 1, kLL128Lanes);
+
+#pragma unroll
+            for(int r = 1; r < ngpus; ++r)
+            {
+                const int peer = (selfRank + r) % ngpus;
+                uint32_t* dst  = reinterpret_cast<uint32_t*>(
+                    &(reinterpret_cast<LLLine128*>(peerScratch[peer]) + bankOffsetLines +
+                      (size_t)selfRank * slot)[ln]);
+                if(isEven)
+                    ll_store_b128(dst + pairBase * 2, myLo, myHi, oddLo, oddHi);
+            }
+        }
+    }
+    else
+    {
+        // ---- CONSUMER half: poll OWN scratch and reduce (phase 2 only) ----
+        const bool isEven   = (lane & 1) == 0;
+        const int  pairBase = lane & ~1;
+        LLLine128* myBase =
+            reinterpret_cast<LLLine128*>(peerScratch[selfRank]) + bankOffsetLines;
+
+        for(size_t ln = groupBase; ln < numLines; ln += groupStride)
+        {
+            const size_t base    = ln * (size_t)kLL128DataElems;
+            const size_t e       = base + (size_t)lane;
+            const bool   hasWord = (lane < kLL128DataElems) && (e < nWords);
+            uint64_t     acc     = hasWord ? sw[e] : 0ull;
+
+            for(int r = 1; r < ngpus; ++r)
+            {
+                const int       peer = (selfRank + r) % ngpus;
+                const uint32_t* src  = reinterpret_cast<const uint32_t*>(
+                    &(myBase + (size_t)peer * slot)[ln]);
+
+                uint32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+                if(lane == 14)
+                {
+                    do
+                    {
+                        ll_load_b128(src + 14 * 2, p0, p1, p2, p3);
+                    } while(p2 != flag);
+                }
+                uint32_t ready = __shfl((lane == 14) ? p2 : 0u, 14, kLL128Lanes);
+                (void)ready;
+
+                if(isEven && pairBase != 14)
+                    ll_load_b128(src + pairBase * 2, p0, p1, p2, p3);
+
+                uint32_t evenLo  = isEven ? p0 : 0u;
+                uint32_t evenHi  = isEven ? p1 : 0u;
+                uint32_t oddLo_v = isEven ? p2 : 0u;
+                uint32_t oddHi_v = isEven ? p3 : 0u;
+                uint32_t rxLo    = __shfl(oddLo_v, pairBase, kLL128Lanes);
+                uint32_t rxHi    = __shfl(oddHi_v, pairBase, kLL128Lanes);
+
+                uint64_t peerVal;
+                if(isEven)
+                    peerVal = ((uint64_t)evenHi << 32) | (uint64_t)evenLo;
+                else
+                    peerVal = ((uint64_t)rxHi << 32) | (uint64_t)rxLo;
+
+                if(hasWord)
+                    acc = ll128_add_word<T>(acc, peerVal);
+            }
+
+            if(hasWord)
+                outW[e] = acc;
+        }
+    }
+
+    ll128EpochEnd(epochDev, flatBlockId, total, epochLen, flag);
+}
+
+/*
+ * 1024 threads per block
+ * 我想的是线程连续读本地到LDS，然后每个线程发送128b数据到peer_scratch
+ * 其实就相当于向量化读写的unroll8（pack_size=16,unroll=8，pack_size*unroll=128）
+ * 128b的消息包有效信息是120b，剩下的都是信号量，所以每个thread可以从LDS里面取120b
+ * 然后填充上信号量发送出去
+ * 所以每个block实际的有效数据是120*1024，用有效数据除128就是unroll8向量化读取本地数据的线程数
+ * 就是120*1024/120=960threads，960个线程
+ * 本地load的时候只有前960个thread将数据load进lds中
+ * 然后所有线程从lds中取128b的数据，加上信号量组成128b的消息包发送给peer_scratch
+ * 这里我需要确认一点，单个线程按照unroll8顺序，发送0-7个16b pack
+ * 当消费者确认收到第7个16b pack（就是轮询读到了信号量）能否肯定前面0~6个16b pack都已经完成发送
+ * 就是我想确认下这个是不是保序的（如果用waitcnt vmcnt 76543210应该可以？）
+ * 比如说第7个消息包收到了但是第3个消息包还在xgmi上面跑，这种情况应该不会出现吧
+ * 如果这种情况能够保序，每个线程都去轮询读第7个消息包，如果轮询到了说明前面的都发送完成
+ * 每个unroll存的peer_scratch的index也可以调整下，比如让相邻的thread的同一次unroll都是连续的
+ * 单个thread的相邻次unroll的index间隔128*1024，类似这种
+ * 轮询读到unroll7包含信号量的消息包后，直接循环展开7次读前面unroll0~6的消息包
+ * */
+template <typename T, int ngpus>
+__global__ void newMemType(
+    void* input_buf, void* output_buf, void* peer_scratch,
+    int size, int rank
+)
+{
+  constexpr int dsize_block = ((120 * 1024) / 128) / sizeof(T);
 }
 
 template <typename P, int ngpus, typename A>
@@ -5164,6 +5347,86 @@ class CustomAllreduce
 
 #undef DISPATCH_LL128_16LP_BS
 #undef LAUNCH_LL128_16LP
+    }
+
+    // LL128 16lane-pair 1-shot all-reduce, PRODUCER/CONSUMER SPLIT variant.
+    // Same scratch/epoch/IPC setup as allreduce_ll128v_16lane_pair (reuses
+    // d_ll128_peers_ / d_ll128_epoch_dev_); only the kernel differs. Each block
+    // is halved at a wave boundary into a producer half (remote store) and a
+    // consumer half (local poll+reduce), so blocks are sized from HALF the
+    // block's groups.
+    template <typename T>
+    void allreduce_ll128v_16lane_pair_split(hipStream_t stream, const T* input,
+                                            T* output, int numel,
+                                            int threads_per_block = 512)
+    {
+        if(!d_ll128_peers_)
+            throw std::runtime_error(
+                "allreduce_ll128v_16lane_pair_split: LL128 peer table not "
+                "initialised. Call alloc_ll128_scratch + init_ll128_peers_ipc "
+                "before use.");
+
+        const size_t count = (size_t)numel;
+        const size_t bytes = count * sizeof(T);
+        if(bytes % 8 != 0)
+            throw std::runtime_error(
+                "allreduce_ll128v_16lane_pair_split: byte count must be a "
+                "multiple of 8");
+        if(bytes > ll128ScratchCapBytes())
+            throw std::runtime_error(
+                "allreduce_ll128v_16lane_pair_split: message " +
+                std::to_string(bytes) + "B exceeds scratch cap " +
+                std::to_string(ll128ScratchCapBytes()) +
+                "B (set AITER_LL128_SCRATCH_CAP_MB to increase)");
+
+        const size_t nWords          = bytes >> 3;
+        const size_t numLines        = ll128NumLines(nWords);
+        const size_t slotStrideLines = numLines; // compact per-call layout
+
+        // Only half the block participates in each phase, so lines are covered
+        // by (threads_per_block/2)/16 groups per block.
+        const int halfGroups = (threads_per_block / 2) / kLL128Lanes;
+        if(halfGroups < 1)
+            throw std::invalid_argument(
+                "allreduce_ll128v_16lane_pair_split: threads_per_block/2 must be "
+                ">= 16 (one lane group per half)");
+        int blocks = std::min<int>(kLL128MaxBlocks,
+                                   (int)((numLines + halfGroups - 1) / halfGroups));
+        if(blocks < 1)
+            blocks = 1;
+
+        T* const* peers = reinterpret_cast<T* const*>(d_ll128_peers_);
+
+#define LAUNCH_LL128_16LP_SPLIT(NGPUS, BS)                                       \
+    ar_ll128v_16lane_pair_split_gfx9<T, NGPUS, BS><<<blocks, BS, 0, stream>>>(   \
+        peers, output, input, count, rank_,                                      \
+        d_ll128_epoch_dev_, kLL128MaxBlocks, slotStrideLines)
+
+#define DISPATCH_LL128_16LP_SPLIT_BS(NGPUS)                                      \
+    switch(threads_per_block) {                                                  \
+    case 256:  LAUNCH_LL128_16LP_SPLIT(NGPUS, 256);  break;                     \
+    case 512:  LAUNCH_LL128_16LP_SPLIT(NGPUS, 512);  break;                     \
+    case 1024: LAUNCH_LL128_16LP_SPLIT(NGPUS, 1024); break;                     \
+    default:                                                                     \
+        throw std::invalid_argument(                                             \
+            "allreduce_ll128v_16lane_pair_split: threads_per_block must be 256, "\
+            "512 or 1024");                                                      \
+    }
+
+        switch(world_size_)
+        {
+        case 2: DISPATCH_LL128_16LP_SPLIT_BS(2); break;
+        case 4: DISPATCH_LL128_16LP_SPLIT_BS(4); break;
+        case 8: DISPATCH_LL128_16LP_SPLIT_BS(8); break;
+        default:
+            throw std::runtime_error(
+                "allreduce_ll128v_16lane_pair_split only supports world_size in "
+                "(2,4,8). Actual = " +
+                std::to_string(world_size_));
+        }
+
+#undef DISPATCH_LL128_16LP_SPLIT_BS
+#undef LAUNCH_LL128_16LP_SPLIT
     }
 
 // reduce_scatter dispatch. Python wrapper is responsible for:

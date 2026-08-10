@@ -42,13 +42,14 @@ _VARIANT_METHODS = {
     "cas": "all_reduce_cas",
     "ll": "all_reduce_ll",
     "ll128_16lane": "all_reduce_ll128_16lane",
+    "ll128_split": "all_reduce_ll128_16lane_split",
 }
 
 # Variants that take no registered_input kwarg (call method(inp, out=out)).
-_NO_REG_VARIANTS = {"ll", "ll128_16lane"}
+_NO_REG_VARIANTS = {"ll", "ll128_16lane", "ll128_split"}
 
 # Variants whose threads_per_block is swept (one row per block size).
-_BS_SWEEP_VARIANTS = {"ll128_16lane"}
+_BS_SWEEP_VARIANTS = {"ll128_16lane", "ll128_split"}
 _BS_SWEEP = [256, 512, 1024]
 
 _K = 1024

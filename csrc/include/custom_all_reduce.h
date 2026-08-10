@@ -73,6 +73,12 @@ void all_reduce_ll128_16lane(fptr_t _fa,
                              const aiter_tensor_t& inp,
                              const aiter_tensor_t& out,
                              int64_t threads_per_block);
+// LL128 16lane-pair 1-shot all-reduce, producer/consumer SPLIT (block halved)
+// overlap POC. Reuses the same LL128 scratch/epoch as all_reduce_ll128_16lane.
+void all_reduce_ll128_16lane_split(fptr_t _fa,
+                                   const aiter_tensor_t& inp,
+                                   const aiter_tensor_t& out,
+                                   int64_t threads_per_block);
 // reduce_scatter dispatcher. (m, n, k, split_dim) describe the canonical
 // shape the Python wrapper collapsed the input to:
 //   split_dim = 0 (kFirst): only `k` (= numel) used

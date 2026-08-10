@@ -100,6 +100,15 @@ def all_reduce_ll128_16lane(
 
 
 @compile_ops("module_custom_all_reduce", develop=True)
+def all_reduce_ll128_16lane_split(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 512,
+) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
 def reduce_scatter(
     _fa: int,
     inp: torch.Tensor,
