@@ -178,6 +178,9 @@ inline size_t ll2shotSlotCapPk()
 }
 
 // Total scratch per rank: 2 banks * nRanks * slotCapPk * 16B (LLPackedMsg).
+// The 2-shot kernel subdivides each bank into two stages (RS input + reduced
+// result), so it treats this as 2 banks * 2 stages * nRanks * (slotCapPk/2) --
+// same bytes, but the per-call chunk is capped at slotCapPk/2 (see launcher).
 inline size_t ll2shotScratchBytes(int nRanks)
 {
     return (size_t)2 * nRanks * ll2shotSlotCapPk() * sizeof(LLPackedMsg);
@@ -346,9 +349,22 @@ __global__ void __launch_bounds__(BLOCK_SIZE) ar_ll_gfx1250(
 // ---------------------------------------------------------------------------
 // LL (16B line) 2-shot allreduce (fused reduce-scatter + allgather)
 // ---------------------------------------------------------------------------
-// Single-kernel 2-shot using the 16B LL line (LLPackedMsg). RS and AG phases
-// run back-to-back, each consuming one epoch. Same thread covers the same
-// chunk packets in both phases — no grid barrier needed.
+// Single-kernel 2-shot using the 16B LL line (LLPackedMsg), structured like the
+// rccl DDA two-shot tier:
+//
+//   * ONE device epoch for the whole kernel (read at entry, written once at
+//     exit) — flagAG is not a separate epoch, both stages carry the same flag.
+//   * bank = flag & 1 double-buffers across CALLS (tolerates cross-device skew).
+//   * Within the selected bank, two stages: stage A (bankOff) holds the RS input
+//     peers publish; stage B (bankOffNext) holds the reduced result. Distinct
+//     regions, so phase 2 can read stage A while publishing stage B, and the
+//     shared flag never collides between them.
+//   * Phase 2 fuses reduce + local write + remote publish: the reduced line
+//     stays in registers and is published straight to peers, so recvbuff is
+//     never re-read from HBM.
+//
+// Same thread covers the same chunk packets in every phase — no grid barrier.
+// The bank spans 2 stages, so the launcher caps chunkPk at slotCap/2.
 
 template <typename T, int ngpus, int BLOCK_SIZE = 256>
 __global__ void __launch_bounds__(BLOCK_SIZE) ar_ll_2shot_gfx1250(
@@ -370,46 +386,53 @@ __global__ void __launch_bounds__(BLOCK_SIZE) ar_ll_2shot_gfx1250(
     const size_t gtid   = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t stride = (size_t)gridDim.x * blockDim.x;
 
-    const size_t myChunkPkOff = (size_t)rank * chunkPk;
-    const uint32_t* in = reinterpret_cast<const uint32_t*>(sendbuff);
+    const size_t   myChunkPkOff = (size_t)rank * chunkPk;
+    const uint32_t* in          = reinterpret_cast<const uint32_t*>(sendbuff);
 
-    // ======== Phase 1: Reduce-Scatter (epoch RS) ========
-    __shared__ uint32_t s_flag_rs;
+    // One epoch for the whole kernel: tid 0 reads this block's persistent flag
+    // and bumps it. Skip 0 as 2 (not 1) to preserve parity, so bank = flag & 1
+    // keeps alternating cleanly across calls. Nothing is baked into a graph
+    // capture — the flag is derived on device every launch.
+    __shared__ uint32_t s_flag;
     if(threadIdx.x == 0)
     {
         uint32_t f = block_flags[blockIdx.x] + 1u;
         if(f == 0u)
-            f = 1u;
-        s_flag_rs = f;
+            f = 2u;
+        s_flag = f;
     }
     __syncthreads();
-    const uint32_t flagRS      = s_flag_rs;
-    const size_t   bankOffRS   = (size_t)(flagRS & 1u) * (size_t)ngpus * slot;
+    const uint32_t flag        = s_flag;
+    // bank (flag&1) double-buffers across calls; the bank spans two stages, each
+    // ngpus*slot packets: stage A (RS input) at bankOff, stage B (reduced) after.
+    const size_t   bankOff     = (size_t)(flag & 1u) * (size_t)ngpus * slot * 2;
+    const size_t   bankOffNext = bankOff + (size_t)ngpus * slot;
 
-    // RS publish: for each peer, push *that peer's* chunk from our sendbuff.
-#pragma unroll
-    for(int r = 1; r < ngpus; ++r)
+    // ---- Phase 1: RS publish. Push each peer *its own* chunk into stage A of
+    // that peer's scratch, slot[rank]. Data-index outer / peer inner so a thread
+    // sprays one packet to every peer before advancing (matches rccl). ----
+    for(size_t pk = gtid; pk < chunkPk; pk += stride)
     {
-        int peer = (rank + r) % ngpus;
-        const size_t peerChunkPkOff = (size_t)peer * chunkPk;
-        LLPackedMsg* dst = reinterpret_cast<LLPackedMsg*>(peer_scratch[peer]) +
-                           bankOffRS + (size_t)rank * slot;
-        for(size_t pk = gtid; pk < chunkPk; pk += stride)
+#pragma unroll
+        for(int r = 1; r < ngpus; ++r)
         {
-            const size_t globalPk = peerChunkPkOff + pk;
-            const uint32_t d0 = in[2 * globalPk];
-            const uint32_t d1 = in[2 * globalPk + 1];
-            ll_store_b128(reinterpret_cast<uint32_t*>(&dst[pk]), d0, flagRS, d1, flagRS);
+            const int    peer          = (rank + r) % ngpus;
+            const size_t peerChunkPkOff = (size_t)peer * chunkPk;
+            const uint32_t d0 = in[2 * (peerChunkPkOff + pk)];
+            const uint32_t d1 = in[2 * (peerChunkPkOff + pk) + 1];
+            LLPackedMsg* dst  = reinterpret_cast<LLPackedMsg*>(peer_scratch[peer]) +
+                               bankOff + (size_t)rank * slot;
+            ll_store_b128(reinterpret_cast<uint32_t*>(&dst[pk]), d0, flag, d1, flag);
         }
     }
 
-    // RS reduce: poll own scratch, reduce with sendbuff, write recvbuff chunk.
-    LLPackedMsg* myBaseRS =
-        reinterpret_cast<LLPackedMsg*>(peer_scratch[rank]) + bankOffRS;
+    // ---- Phase 2: reduce my chunk, write it locally, and publish the reduced
+    // line straight to every peer's stage B — fused, so the result never leaves
+    // registers to be re-read from HBM. Self is read directly from sendbuff. ----
+    LLPackedMsg* myBase = reinterpret_cast<LLPackedMsg*>(peer_scratch[rank]) + bankOff;
     for(size_t pk = gtid; pk < chunkPk; pk += stride)
     {
-        const size_t globalPk = myChunkPkOff + pk;
-        PL selfv = *reinterpret_cast<const PL*>(&in[2 * globalPk]);
+        PL selfv = *reinterpret_cast<const PL*>(&in[2 * (myChunkPkOff + pk)]);
         AL acc;
 #pragma unroll
         for(int j = 0; j < LP; ++j)
@@ -417,15 +440,15 @@ __global__ void __launch_bounds__(BLOCK_SIZE) ar_ll_2shot_gfx1250(
 
         for(int r = 1; r < ngpus; ++r)
         {
-            int                   peer = (rank + r) % ngpus;
-            volatile LLPackedMsg* src  = myBaseRS + (size_t)peer * slot;
+            const int             peer = (rank + r) % ngpus;
+            volatile LLPackedMsg* src  = myBase + (size_t)peer * slot;
             uint32_t d0, f0, d1, f1;
             do
             {
                 ll_load_b128(
                     reinterpret_cast<const uint32_t*>(const_cast<LLPackedMsg*>(&src[pk])),
                     d0, f0, d1, f1);
-            } while(f0 != flagRS || f1 != flagRS);
+            } while(f0 != flag || f1 != flag);
 
             const uint32_t w[2] = {d0, d1};
             PL             pv   = *reinterpret_cast<const PL*>(w);
@@ -438,61 +461,42 @@ __global__ void __launch_bounds__(BLOCK_SIZE) ar_ll_2shot_gfx1250(
 #pragma unroll
         for(int j = 0; j < LP; ++j)
             ov[j] = downcast_s<T>(acc[j]);
-        reinterpret_cast<PL*>(recvbuff)[globalPk] = ov;
-    }
 
-    if(threadIdx.x == 0)
-        block_flags[blockIdx.x] = flagRS;
+        // local: my chunk of recvbuff.
+        reinterpret_cast<PL*>(recvbuff)[myChunkPkOff + pk] = ov;
 
-    // ======== Phase 2: AllGather (epoch AG) ========
-    __shared__ uint32_t s_flag_ag;
-    if(threadIdx.x == 0)
-    {
-        uint32_t f = block_flags[blockIdx.x] + 1u;
-        if(f == 0u)
-            f = 1u;
-        s_flag_ag = f;
-    }
-    __syncthreads();
-    const uint32_t flagAG      = s_flag_ag;
-    const size_t   bankOffAG   = (size_t)(flagAG & 1u) * (size_t)ngpus * slot;
-
-    const uint32_t* myReduced = reinterpret_cast<const uint32_t*>(recvbuff) +
-                                2 * myChunkPkOff;
-
-    // AG publish: push my reduced chunk to every peer's scratch[rank].
-    for(size_t pk = gtid; pk < chunkPk; pk += stride)
-    {
-        const uint32_t d0 = myReduced[2 * pk];
-        const uint32_t d1 = myReduced[2 * pk + 1];
+        // remote: publish the same line (from registers) to every peer's stage B.
+        const uint32_t o0 = reinterpret_cast<const uint32_t*>(&ov)[0];
+        const uint32_t o1 = reinterpret_cast<const uint32_t*>(&ov)[1];
 #pragma unroll
         for(int r = 1; r < ngpus; ++r)
         {
-            int          peer = (rank + r) % ngpus;
+            const int    peer = (rank + r) % ngpus;
             LLPackedMsg* dst  = reinterpret_cast<LLPackedMsg*>(peer_scratch[peer]) +
-                               bankOffAG + (size_t)rank * slot;
-            ll_store_b128(reinterpret_cast<uint32_t*>(&dst[pk]), d0, flagAG, d1, flagAG);
+                               bankOffNext + (size_t)rank * slot;
+            ll_store_b128(reinterpret_cast<uint32_t*>(&dst[pk]), o0, flag, o1, flag);
         }
     }
 
-    // AG gather: poll own scratch for each peer's chunk, write recvbuff.
-    LLPackedMsg* myBaseAG =
-        reinterpret_cast<LLPackedMsg*>(peer_scratch[rank]) + bankOffAG;
-    for(int r = 1; r < ngpus; ++r)
+    // ---- Phase 3: AG gather. Poll stage B for each peer's reduced chunk and
+    // write it to that peer's slice of recvbuff. Data-index outer / peer inner
+    // (matches rccl). ----
+    myBase = reinterpret_cast<LLPackedMsg*>(peer_scratch[rank]) + bankOffNext;
+    for(size_t pk = gtid; pk < chunkPk; pk += stride)
     {
-        int peer = (rank + r) % ngpus;
-        const size_t peerChunkPkOff = (size_t)peer * chunkPk;
-        volatile LLPackedMsg* src = myBaseAG + (size_t)peer * slot;
-
-        for(size_t pk = gtid; pk < chunkPk; pk += stride)
+#pragma unroll
+        for(int r = 1; r < ngpus; ++r)
         {
+            const int             peer          = (rank + r) % ngpus;
+            const size_t          peerChunkPkOff = (size_t)peer * chunkPk;
+            volatile LLPackedMsg* src           = myBase + (size_t)peer * slot;
             uint32_t d0, f0, d1, f1;
             do
             {
                 ll_load_b128(
                     reinterpret_cast<const uint32_t*>(const_cast<LLPackedMsg*>(&src[pk])),
                     d0, f0, d1, f1);
-            } while(f0 != flagAG || f1 != flagAG);
+            } while(f0 != flag || f1 != flag);
 
             const uint32_t w[2] = {d0, d1};
             PL pv = *reinterpret_cast<const PL*>(w);
@@ -500,8 +504,9 @@ __global__ void __launch_bounds__(BLOCK_SIZE) ar_ll_2shot_gfx1250(
         }
     }
 
+    // Single epoch write-back at exit (no mid-kernel flag round-trip).
     if(threadIdx.x == 0)
-        block_flags[blockIdx.x] = flagAG;
+        block_flags[blockIdx.x] = flag;
 }
 
 // ---------------------------------------------------------------------------
@@ -3436,9 +3441,12 @@ public:
                 "all_reduce_ll_2shot: packet count must be divisible by world_size");
 
         const size_t chunkPk = nPk / (size_t)world_size_;
-        if(chunkPk > ll2shotSlotCapPk())
+        // Each bank now holds two stages (RS input + reduced result), so a
+        // single call needs 2 banks * 2 stages * nRanks * chunkPk packets, i.e.
+        // the physical scratch (2 * nRanks * slotCap) fits only chunkPk<=cap/2.
+        if(chunkPk > ll2shotSlotCapPk() / 2)
             throw std::runtime_error(
-                "all_reduce_ll_2shot: per-rank chunk exceeds scratch cap "
+                "all_reduce_ll_2shot: per-rank chunk exceeds scratch cap/2 "
                 "(set AITER_LL_2SHOT_SCRATCH_CAP_MB to increase)");
 
         const size_t slotStridePk = chunkPk;
