@@ -114,11 +114,69 @@ void all_reduce_ll(fptr_t _fa,
                    const aiter_tensor_t& inp,
                    const aiter_tensor_t& out,
                    int64_t threads_per_block);
+// LL regcache: register-cached 1-shot (reuses POC scratch).
+void all_reduce_ll_regcache(fptr_t _fa,
+                            const aiter_tensor_t& inp,
+                            const aiter_tensor_t& out,
+                            int64_t threads_per_block);
+// LL dwordx4: 16B-read 1-shot (reuses POC scratch).
+void all_reduce_ll_dwordx4(fptr_t _fa,
+                            const aiter_tensor_t& inp,
+                            const aiter_tensor_t& out,
+                            int64_t threads_per_block);
 // LL (16B-line) 2-shot allreduce (fused reduce-scatter + allgather).
 void all_reduce_ll_2shot(fptr_t _fa,
                          const aiter_tensor_t& inp,
                          const aiter_tensor_t& out,
                          int64_t threads_per_block);
+// LL128 unroll2 (8-lane/16B, 1-shot, flag-in-data) scratch + peer table init.
+int64_t alloc_ll128_unroll2_scratch(fptr_t _fa);
+void init_ll128_unroll2_peers(fptr_t _fa,
+                              const std::vector<int64_t>& all_ptrs);
+void init_ll128_unroll2_peers_ipc(fptr_t _fa,
+                                  const std::vector<int64_t>& ipc_handle_ptrs,
+                                  const std::vector<int64_t>& offsets);
+// LL128 unroll2 (8-lane/16B, 1-shot) allreduce.
+void all_reduce_ll128_unroll2(fptr_t _fa,
+                              const aiter_tensor_t& inp,
+                              const aiter_tensor_t& out,
+                              int64_t threads_per_block);
+// LL128 unroll2 last-flag-only variant (reuses unroll2 scratch).
+void all_reduce_ll128_unroll2_lastflag(fptr_t _fa,
+                                       const aiter_tensor_t& inp,
+                                       const aiter_tensor_t& out,
+                                       int64_t threads_per_block);
+// Separated-flag unroll4 scratch + peer table init.
+int64_t alloc_flaglast_scratch(fptr_t _fa);
+void init_flaglast_peers(fptr_t _fa,
+                         const std::vector<int64_t>& all_ptrs);
+void init_flaglast_peers_ipc(fptr_t _fa,
+                             const std::vector<int64_t>& ipc_handle_ptrs,
+                             const std::vector<int64_t>& offsets);
+// Separated-flag allreduce (configurable unroll).
+void all_reduce_flaglast(fptr_t _fa,
+                         const aiter_tensor_t& inp,
+                         const aiter_tensor_t& out,
+                         int64_t threads_per_block,
+                         int64_t unroll_factor);
+// Separated-flag 2-shot allreduce (configurable unroll, reuses flaglast scratch).
+void all_reduce_flaglast_2shot(fptr_t _fa,
+                               const aiter_tensor_t& inp,
+                               const aiter_tensor_t& out,
+                               int64_t threads_per_block,
+                               int64_t unroll_factor);
+// LL128 unroll4 (8-lane/16B, 1-shot, flag-in-data) scratch + peer table init.
+int64_t alloc_ll128_unroll4_scratch(fptr_t _fa);
+void init_ll128_unroll4_peers(fptr_t _fa,
+                              const std::vector<int64_t>& all_ptrs);
+void init_ll128_unroll4_peers_ipc(fptr_t _fa,
+                                  const std::vector<int64_t>& ipc_handle_ptrs,
+                                  const std::vector<int64_t>& offsets);
+// LL128 unroll4 (8-lane/16B, 1-shot) allreduce.
+void all_reduce_ll128_unroll4(fptr_t _fa,
+                              const aiter_tensor_t& inp,
+                              const aiter_tensor_t& out,
+                              int64_t threads_per_block);
 // LL128 16lane-pair allreduce (1-shot).
 void all_reduce_ll128v_16lane_pair(fptr_t _fa,
                                    const aiter_tensor_t& inp,

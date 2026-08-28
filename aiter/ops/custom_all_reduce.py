@@ -479,8 +479,115 @@ def all_reduce_ll_gfx1250(
 ) -> None: ...
 
 
+@compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_ll_regcache", develop=True)
+def all_reduce_ll_regcache_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 256,
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_ll_dwordx4", develop=True)
+def all_reduce_ll_dwordx4_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 256,
+) -> None: ...
+
+
 @compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_ll_2shot", develop=True)
 def all_reduce_ll_2shot_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 256,
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="alloc_ll128_unroll2_scratch", develop=True)
+def alloc_ll128_unroll2_scratch_gfx1250(_fa: int) -> int: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="init_ll128_unroll2_peers", develop=True)
+def init_ll128_unroll2_peers_gfx1250(_fa: int, all_ptrs: list[int]) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="init_ll128_unroll2_peers_ipc", develop=True)
+def init_ll128_unroll2_peers_ipc_gfx1250(
+    _fa: int, ipc_handle_ptrs: list[int], offsets: list[int]
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_ll128_unroll2", develop=True)
+def all_reduce_ll128_unroll2_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 256,
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_ll128_unroll2_lastflag", develop=True)
+def all_reduce_ll128_unroll2_lastflag_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 256,
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="alloc_flaglast_scratch", develop=True)
+def alloc_flaglast_scratch_gfx1250(_fa: int) -> int: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="init_flaglast_peers", develop=True)
+def init_flaglast_peers_gfx1250(_fa: int, all_ptrs: list[int]) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="init_flaglast_peers_ipc", develop=True)
+def init_flaglast_peers_ipc_gfx1250(
+    _fa: int, ipc_handle_ptrs: list[int], offsets: list[int]
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_flaglast", develop=True)
+def all_reduce_flaglast_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 256,
+    unroll_factor: int = 4,
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_flaglast_2shot", develop=True)
+def all_reduce_flaglast_2shot_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 256,
+    unroll_factor: int = 4,
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="alloc_ll128_unroll4_scratch", develop=True)
+def alloc_ll128_unroll4_scratch_gfx1250(_fa: int) -> int: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="init_ll128_unroll4_peers", develop=True)
+def init_ll128_unroll4_peers_gfx1250(_fa: int, all_ptrs: list[int]) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="init_ll128_unroll4_peers_ipc", develop=True)
+def init_ll128_unroll4_peers_ipc_gfx1250(
+    _fa: int, ipc_handle_ptrs: list[int], offsets: list[int]
+) -> None: ...
+
+
+@compile_ops(GFX1250_MD_NAME, fc_name="all_reduce_ll128_unroll4", develop=True)
+def all_reduce_ll128_unroll4_gfx1250(
     _fa: int,
     inp: torch.Tensor,
     out: torch.Tensor,

@@ -773,6 +773,90 @@ void all_reduce_ll(fptr_t _fa,
     }
 }
 
+// ---- LL regcache (register-cached 1-shot, POC scratch) ----
+
+void all_reduce_ll_regcache(fptr_t _fa,
+                            const aiter_tensor_t& inp,
+                            const aiter_tensor_t& out,
+                            int64_t threads_per_block)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    auto fa    = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    auto dtype = inp.dtype();
+    int numel  = inp.numel();
+    int tpb    = static_cast<int>(threads_per_block);
+
+    switch(dtype)
+    {
+    case AITER_DTYPE_fp32:
+        fa->allreduce_ll_regcache<opus::fp32_t>(
+            aiter::getCurrentHIPStream(),
+            reinterpret_cast<const opus::fp32_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::fp32_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+    case AITER_DTYPE_fp16:
+        fa->allreduce_ll_regcache<opus::fp16_t>(
+            aiter::getCurrentHIPStream(),
+            reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+    case AITER_DTYPE_bf16:
+        fa->allreduce_ll_regcache<opus::bf16_t>(
+            aiter::getCurrentHIPStream(),
+            reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+    default:
+        throw std::runtime_error(
+            "all_reduce_ll_regcache only supports float32, float16 and bfloat16");
+    }
+}
+
+// ---- LL dwordx4 (16B-read 1-shot, POC scratch) ----
+
+void all_reduce_ll_dwordx4(fptr_t _fa,
+                            const aiter_tensor_t& inp,
+                            const aiter_tensor_t& out,
+                            int64_t threads_per_block)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    auto fa    = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    auto dtype = inp.dtype();
+    int numel  = inp.numel();
+    int tpb    = static_cast<int>(threads_per_block);
+
+    switch(dtype)
+    {
+    case AITER_DTYPE_fp32:
+        fa->allreduce_ll_dwordx4<opus::fp32_t>(
+            aiter::getCurrentHIPStream(),
+            reinterpret_cast<const opus::fp32_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::fp32_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+    case AITER_DTYPE_fp16:
+        fa->allreduce_ll_dwordx4<opus::fp16_t>(
+            aiter::getCurrentHIPStream(),
+            reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+    case AITER_DTYPE_bf16:
+        fa->allreduce_ll_dwordx4<opus::bf16_t>(
+            aiter::getCurrentHIPStream(),
+            reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+    default:
+        throw std::runtime_error(
+            "all_reduce_ll_dwordx4 only supports float32, float16 and bfloat16");
+    }
+}
+
 // ---- LL (16B-line) 2-shot allreduce (fused RS + AG) ----
 
 void all_reduce_ll_2shot(fptr_t _fa,
@@ -812,6 +896,273 @@ void all_reduce_ll_2shot(fptr_t _fa,
     default:
         throw std::runtime_error(
             "all_reduce_ll_2shot only supports float32, float16 and bfloat16");
+    }
+}
+
+// ---- LL128 unroll2 (8-lane/16B, 1-shot POC) scratch + peer table init ----
+
+int64_t alloc_ll128_unroll2_scratch(fptr_t _fa)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    return (int64_t)fa->alloc_ll128_unroll2_scratch_();
+}
+
+void init_ll128_unroll2_peers(fptr_t _fa,
+                              const std::vector<int64_t>& all_ptrs)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    fa->init_ll128_unroll2_peers_(all_ptrs);
+}
+
+void init_ll128_unroll2_peers_ipc(fptr_t _fa,
+                                  const std::vector<int64_t>& ipc_handle_ptrs,
+                                  const std::vector<int64_t>& offsets)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    int world_size = offsets.size();
+    std::vector<hipIpcMemHandle_t> ipc_handles(world_size);
+    for(int i = 0; i < world_size; i++)
+    {
+        std::memcpy(&ipc_handles[i], (void*)ipc_handle_ptrs[i],
+                    sizeof(hipIpcMemHandle_t));
+    }
+    fa->init_ll128_unroll2_peers_ipc_(ipc_handles.data(), offsets.data());
+}
+
+// ---- LL128 unroll2 (8-lane/16B, 1-shot) allreduce (2-byte dtypes only) ----
+
+void all_reduce_ll128_unroll2(fptr_t _fa,
+                              const aiter_tensor_t& inp,
+                              const aiter_tensor_t& out,
+                              int64_t threads_per_block)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    auto fa    = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    auto dtype = inp.dtype();
+    int numel  = inp.numel();
+    int tpb    = static_cast<int>(threads_per_block);
+
+    switch(dtype)
+    {
+    case AITER_DTYPE_fp16:
+        fa->allreduce_ll128_unroll2<opus::fp16_t>(
+            aiter::getCurrentHIPStream(),
+            reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+    case AITER_DTYPE_bf16:
+        fa->allreduce_ll128_unroll2<opus::bf16_t>(
+            aiter::getCurrentHIPStream(),
+            reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+    default:
+        throw std::runtime_error(
+            "all_reduce_ll128_unroll2 POC only supports float16 and bfloat16");
+    }
+}
+
+// ---- LL128 unroll2 last-flag-only variant (reuses unroll2 scratch) ----
+
+void all_reduce_ll128_unroll2_lastflag(fptr_t _fa,
+                                       const aiter_tensor_t& inp,
+                                       const aiter_tensor_t& out,
+                                       int64_t threads_per_block)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    auto fa    = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    auto dtype = inp.dtype();
+    int numel  = inp.numel();
+    int tpb    = static_cast<int>(threads_per_block);
+
+    switch(dtype)
+    {
+    case AITER_DTYPE_fp16:
+        fa->allreduce_ll128_unroll2_lastflag<opus::fp16_t>(
+            aiter::getCurrentHIPStream(),
+            reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+    case AITER_DTYPE_bf16:
+        fa->allreduce_ll128_unroll2_lastflag<opus::bf16_t>(
+            aiter::getCurrentHIPStream(),
+            reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+    default:
+        throw std::runtime_error(
+            "all_reduce_ll128_unroll2_lastflag only supports float16 and bfloat16");
+    }
+}
+
+// ---- Separated-flag unroll4 scratch + peer table init ----
+
+int64_t alloc_flaglast_scratch(fptr_t _fa)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    return (int64_t)fa->alloc_flaglast_scratch_();
+}
+
+void init_flaglast_peers(fptr_t _fa,
+                         const std::vector<int64_t>& all_ptrs)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    fa->init_flaglast_peers_(all_ptrs);
+}
+
+void init_flaglast_peers_ipc(fptr_t _fa,
+                             const std::vector<int64_t>& ipc_handle_ptrs,
+                             const std::vector<int64_t>& offsets)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    int world_size = offsets.size();
+    std::vector<hipIpcMemHandle_t> ipc_handles(world_size);
+    for(int i = 0; i < world_size; i++)
+    {
+        std::memcpy(&ipc_handles[i], (void*)ipc_handle_ptrs[i],
+                    sizeof(hipIpcMemHandle_t));
+    }
+    fa->init_flaglast_peers_ipc_(ipc_handles.data(), offsets.data());
+}
+
+void all_reduce_flaglast(fptr_t _fa,
+                         const aiter_tensor_t& inp,
+                         const aiter_tensor_t& out,
+                         int64_t threads_per_block,
+                         int64_t unroll_factor)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    auto fa    = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    auto dtype = inp.dtype();
+    int numel  = inp.numel();
+    int tpb    = static_cast<int>(threads_per_block);
+    int uf     = static_cast<int>(unroll_factor);
+
+    switch(dtype)
+    {
+    case AITER_DTYPE_fp16:
+        fa->allreduce_flaglast<opus::fp16_t>(
+            aiter::getCurrentHIPStream(),
+            reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
+            numel, tpb, uf);
+        break;
+    case AITER_DTYPE_bf16:
+        fa->allreduce_flaglast<opus::bf16_t>(
+            aiter::getCurrentHIPStream(),
+            reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
+            numel, tpb, uf);
+        break;
+    default:
+        throw std::runtime_error(
+            "all_reduce_flaglast only supports float16 and bfloat16");
+    }
+}
+
+// ---- Separated-flag 2-shot allreduce (reuses flaglast scratch) ----
+
+void all_reduce_flaglast_2shot(fptr_t _fa,
+                               const aiter_tensor_t& inp,
+                               const aiter_tensor_t& out,
+                               int64_t threads_per_block,
+                               int64_t unroll_factor)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    auto fa    = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    auto dtype = inp.dtype();
+    int numel  = inp.numel();
+    int tpb    = static_cast<int>(threads_per_block);
+    int uf     = static_cast<int>(unroll_factor);
+
+    switch(dtype)
+    {
+    case AITER_DTYPE_fp16:
+        fa->allreduce_flaglast_2shot<opus::fp16_t>(
+            aiter::getCurrentHIPStream(),
+            reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
+            numel, tpb, uf);
+        break;
+    case AITER_DTYPE_bf16:
+        fa->allreduce_flaglast_2shot<opus::bf16_t>(
+            aiter::getCurrentHIPStream(),
+            reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
+            numel, tpb, uf);
+        break;
+    default:
+        throw std::runtime_error(
+            "all_reduce_flaglast_2shot only supports float16 and bfloat16");
+    }
+}
+
+// ---- LL128 unroll4 (8-lane/16B, 1-shot) scratch + peer table init ----
+
+int64_t alloc_ll128_unroll4_scratch(fptr_t _fa)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    return (int64_t)fa->alloc_ll128_unroll4_scratch_();
+}
+
+void init_ll128_unroll4_peers(fptr_t _fa,
+                              const std::vector<int64_t>& all_ptrs)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    fa->init_ll128_unroll4_peers_(all_ptrs);
+}
+
+void init_ll128_unroll4_peers_ipc(fptr_t _fa,
+                                  const std::vector<int64_t>& ipc_handle_ptrs,
+                                  const std::vector<int64_t>& offsets)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    int world_size = offsets.size();
+    std::vector<hipIpcMemHandle_t> ipc_handles(world_size);
+    for(int i = 0; i < world_size; i++)
+    {
+        std::memcpy(&ipc_handles[i], (void*)ipc_handle_ptrs[i],
+                    sizeof(hipIpcMemHandle_t));
+    }
+    fa->init_ll128_unroll4_peers_ipc_(ipc_handles.data(), offsets.data());
+}
+
+// ---- LL128 unroll4 (8-lane/16B, 1-shot) allreduce (2-byte dtypes only) ----
+
+void all_reduce_ll128_unroll4(fptr_t _fa,
+                              const aiter_tensor_t& inp,
+                              const aiter_tensor_t& out,
+                              int64_t threads_per_block)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    auto fa    = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    auto dtype = inp.dtype();
+    int numel  = inp.numel();
+    int tpb    = static_cast<int>(threads_per_block);
+
+    switch(dtype)
+    {
+    case AITER_DTYPE_fp16:
+        fa->allreduce_ll128_unroll4<opus::fp16_t>(
+            aiter::getCurrentHIPStream(),
+            reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+    case AITER_DTYPE_bf16:
+        fa->allreduce_ll128_unroll4<opus::bf16_t>(
+            aiter::getCurrentHIPStream(),
+            reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+    default:
+        throw std::runtime_error(
+            "all_reduce_ll128_unroll4 POC only supports float16 and bfloat16");
     }
 }
 

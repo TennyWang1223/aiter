@@ -998,11 +998,20 @@ class CustomAllreduce:
                         self._init_ll_poc_ipc()
                     elif name == "ll_2shot":
                         self._init_ll_2shot_ipc()
+                    elif name == "ll128_unroll2":
+                        self._init_ll128_unroll2_ipc()
+                    elif name == "ll128_unroll4":
+                        self._init_ll128_unroll4_ipc()
+                    elif name == "flaglast":
+                        self._init_flaglast_ipc()
                     elif name == "cas":
                         self._init_cas_flags_ipc()
             else:
                 self._init_ll128_ipc()
                 self._init_ll_2shot_ipc()
+                self._init_ll128_unroll2_ipc()
+                self._init_ll128_unroll4_ipc()
+                self._init_flaglast_ipc()
                 self._init_cas_flags_ipc()
         else:
             # gfx9 (old arch): set up the CAS barrier flag table, the LL POC
@@ -1078,6 +1087,36 @@ class CustomAllreduce:
         scratch_ptr = ops.alloc_ll_2shot_scratch_gfx1250(self._ptr)
         handles, offsets = self._pool._broadcast_ipc(scratch_ptr)
         ops.init_ll_2shot_peers_ipc_gfx1250(
+            self._ptr,
+            [h.data_ptr() for h in handles],
+            offsets,
+        )
+
+    def _init_ll128_unroll2_ipc(self):
+        """Allocate LL128 unroll2 scratch and exchange IPC handles across ranks."""
+        scratch_ptr = ops.alloc_ll128_unroll2_scratch_gfx1250(self._ptr)
+        handles, offsets = self._pool._broadcast_ipc(scratch_ptr)
+        ops.init_ll128_unroll2_peers_ipc_gfx1250(
+            self._ptr,
+            [h.data_ptr() for h in handles],
+            offsets,
+        )
+
+    def _init_ll128_unroll4_ipc(self):
+        """Allocate LL128 unroll4 scratch and exchange IPC handles across ranks."""
+        scratch_ptr = ops.alloc_ll128_unroll4_scratch_gfx1250(self._ptr)
+        handles, offsets = self._pool._broadcast_ipc(scratch_ptr)
+        ops.init_ll128_unroll4_peers_ipc_gfx1250(
+            self._ptr,
+            [h.data_ptr() for h in handles],
+            offsets,
+        )
+
+    def _init_flaglast_ipc(self):
+        """Allocate separated-flag scratch and exchange IPC handles across ranks."""
+        scratch_ptr = ops.alloc_flaglast_scratch_gfx1250(self._ptr)
+        handles, offsets = self._pool._broadcast_ipc(scratch_ptr)
+        ops.init_flaglast_peers_ipc_gfx1250(
             self._ptr,
             [h.data_ptr() for h in handles],
             offsets,
