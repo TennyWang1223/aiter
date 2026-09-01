@@ -600,6 +600,44 @@ void all_reduce_ll(fptr_t _fa,
     }
 }
 
+// ---- LL (m, 7168) smem-repacked all-reduce variant (bf16/half only) ----
+
+void all_reduce_ll_m7168(fptr_t _fa,
+                         const aiter_tensor_t& inp,
+                         const aiter_tensor_t& out,
+                         int64_t threads_per_block)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto fa    = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    auto dtype = inp.dtype();
+    int numel  = inp.numel();
+    int tpb    = static_cast<int>(threads_per_block);
+
+    switch(dtype)
+    {
+    case AITER_DTYPE_fp16:
+        fa->allreduce_ll_m7168<opus::fp16_t>(
+            stream,
+            reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
+    case AITER_DTYPE_bf16:
+        fa->allreduce_ll_m7168<opus::bf16_t>(
+            stream,
+            reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+#endif
+    default:
+        throw std::runtime_error(
+            "all_reduce_ll_m7168 only supports float16 and bfloat16");
+    }
+}
+
 // ---- LL128 16lane-pair 1-shot all-reduce (flag-in-data, LL128 scratch) ----
 
 int64_t alloc_ll128_scratch(fptr_t _fa)
@@ -706,6 +744,42 @@ void all_reduce_ll128_16lane_split(fptr_t _fa,
         throw std::runtime_error(
             "all_reduce_ll128_16lane_split only supports float32, float16 and "
             "bfloat16");
+    }
+}
+
+void all_reduce_ll128_unroll2(fptr_t _fa,
+                              const aiter_tensor_t& inp,
+                              const aiter_tensor_t& out,
+                              int64_t threads_per_block)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t    stream = aiter::getCurrentHIPStream();
+    auto           fa     = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    auto           dtype  = inp.dtype();
+    int            numel  = inp.numel();
+    int            tpb    = static_cast<int>(threads_per_block);
+
+    switch(dtype)
+    {
+    case AITER_DTYPE_fp16:
+        fa->allreduce_ll128_unroll2<opus::fp16_t>(
+            stream,
+            reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+#if(__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
+    case AITER_DTYPE_bf16:
+        fa->allreduce_ll128_unroll2<opus::bf16_t>(
+            stream,
+            reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
+            numel, tpb);
+        break;
+#endif
+    default:
+        throw std::runtime_error(
+            "all_reduce_ll128_unroll2 only supports float16 and bfloat16");
     }
 }
 

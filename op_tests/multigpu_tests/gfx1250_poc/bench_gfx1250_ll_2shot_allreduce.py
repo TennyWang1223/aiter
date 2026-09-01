@@ -38,6 +38,7 @@ _INIT_TIMEOUT_SEC = 180
 _VARIANT_OPS = {
     "16lane_pair":       "all_reduce_ll128v_16lane_pair_gfx1250",
     "16lane_pair_2shot": "all_reduce_ll128v_16lane_pair_2shot_gfx1250",
+    "ll":                "all_reduce_ll_gfx1250",
     "ll_2shot":          "all_reduce_ll_2shot_gfx1250",
 }
 

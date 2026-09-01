@@ -81,6 +81,15 @@ def all_reduce_ll(
 
 
 @compile_ops("module_custom_all_reduce", develop=True)
+def all_reduce_ll_m7168(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 512,
+) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
 def alloc_ll128_scratch(_fa: int) -> int: ...
 
 
@@ -101,6 +110,15 @@ def all_reduce_ll128_16lane(
 
 @compile_ops("module_custom_all_reduce", develop=True)
 def all_reduce_ll128_16lane_split(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    threads_per_block: int = 512,
+) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def all_reduce_ll128_unroll2(
     _fa: int,
     inp: torch.Tensor,
     out: torch.Tensor,

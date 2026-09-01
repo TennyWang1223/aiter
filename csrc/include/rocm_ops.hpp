@@ -522,6 +522,12 @@ namespace py = pybind11;
           py::arg("inp"),                                                                      \
           py::arg("out"),                                                                      \
           py::arg("threads_per_block") = 256);                                                 \
+    m.def("all_reduce_ll_m7168",                                                               \
+          &aiter::all_reduce_ll_m7168,                                                         \
+          py::arg("_fa"),                                                                      \
+          py::arg("inp"),                                                                      \
+          py::arg("out"),                                                                      \
+          py::arg("threads_per_block") = 512);                                                 \
     m.def("alloc_ll128_scratch", &aiter::alloc_ll128_scratch, py::arg("_fa"));                 \
     m.def("init_ll128_peers_ipc",                                                              \
           &aiter::init_ll128_peers_ipc,                                                        \
@@ -536,6 +542,12 @@ namespace py = pybind11;
           py::arg("threads_per_block") = 1024);                                                \
     m.def("all_reduce_ll128_16lane_split",                                                     \
           &aiter::all_reduce_ll128_16lane_split,                                               \
+          py::arg("_fa"),                                                                      \
+          py::arg("inp"),                                                                      \
+          py::arg("out"),                                                                      \
+          py::arg("threads_per_block") = 512);                                                 \
+    m.def("all_reduce_ll128_unroll2",                                                          \
+          &aiter::all_reduce_ll128_unroll2,                                                    \
           py::arg("_fa"),                                                                      \
           py::arg("inp"),                                                                      \
           py::arg("out"),                                                                      \

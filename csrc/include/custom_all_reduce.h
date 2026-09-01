@@ -63,6 +63,12 @@ void all_reduce_ll(fptr_t _fa,
                    const aiter_tensor_t& inp,
                    const aiter_tensor_t& out,
                    int64_t threads_per_block);
+// LL (m, 7168) smem-repacked all-reduce variant (bf16/half only, blockDim 512).
+// Reuses the LL POC scratch/peers set up by alloc_ll_poc_scratch + init_ll_poc_peers_ipc.
+void all_reduce_ll_m7168(fptr_t _fa,
+                         const aiter_tensor_t& inp,
+                         const aiter_tensor_t& out,
+                         int64_t threads_per_block);
 // LL128 16lane-pair 1-shot all-reduce (flag-in-data, no grid barrier). Requires
 // the LL128 scratch to be set up via alloc_ll128_scratch + init_ll128_peers_ipc.
 int64_t alloc_ll128_scratch(fptr_t _fa);
@@ -79,6 +85,12 @@ void all_reduce_ll128_16lane_split(fptr_t _fa,
                                    const aiter_tensor_t& inp,
                                    const aiter_tensor_t& out,
                                    int64_t threads_per_block);
+// LL128 unroll2 POC (8-lane groups, 15-pack lines, flag-in-data). 2-byte dtype
+// only. Reuses the LL128 scratch/peers as all_reduce_ll128_16lane.
+void all_reduce_ll128_unroll2(fptr_t _fa,
+                              const aiter_tensor_t& inp,
+                              const aiter_tensor_t& out,
+                              int64_t threads_per_block);
 // reduce_scatter dispatcher. (m, n, k, split_dim) describe the canonical
 // shape the Python wrapper collapsed the input to:
 //   split_dim = 0 (kFirst): only `k` (= numel) used

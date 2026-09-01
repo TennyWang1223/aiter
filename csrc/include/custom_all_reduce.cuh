@@ -412,6 +412,40 @@ DINLINE void ll_store_b128(uint32_t* dst, uint32_t a0, uint32_t a1, uint32_t a2,
     asm volatile("" ::: "memory");
 }
 
+template <typename T>
+DINLINE void remote_store_b128(uint32_t* dst, opus::vector_t<T, 16 / sizeof(T)> data)
+{
+  union
+  {
+    llx_v4u v;
+    T w[16 / sizeof(T)];
+  } u;
+#pragma unroll
+  for (int i = 0; i < 16 / sizeof(T); ++i)
+  {
+    u.w[i] = data[i];
+  }
+  __builtin_nontemporal_store(u.v, reinterpret_cast<llx_v4u*>(dst));
+  asm volatile("" ::: "memory");
+}
+
+template <typename T>
+DINLINE void remote_load_b128(const uint32_t* src, opus::vector_t<T, 16 / sizeof(T)>& data)
+{
+  asm volatile("" ::: "memory");
+  union
+  {
+    llx_v4u v;
+    T w[16 / sizeof(T)];
+  } u;
+  u.v = __builtin_nontemporal_load(reinterpret_cast<llx_v4u*>(const_cast<uint32_t*>(src)));
+#pragma unroll
+  for (int i = 0; i < 16 / sizeof(T); ++i)
+  {
+    data[i] = u.w[i];
+  }
+}
+
 DINLINE void ll_load_b128(
     const uint32_t* src, uint32_t& o0, uint32_t& o1, uint32_t& o2, uint32_t& o3)
 {
@@ -528,6 +562,132 @@ __global__ void __launch_bounds__(BLOCK_SIZE) ar_ll_gfx9(
         block_flags[blockIdx.x] = flag;
 }
 
+// (m, 7168) case only
+// bf16, half only
+template <typename T, int ngpus>
+__global__ void __launch_bounds__(512, 2) ar_ll_gfx9_variation(
+    const T* __restrict__ input,
+    T* const* __restrict__ peer_scratch, // ngpus scratch bases (device table)
+    T* __restrict__ output,
+    // size_t size,          // element number
+    int m,
+    int rank,
+    uint32_t* __restrict__ block_flags, // device array[gridDim.x], persisted
+    size_t slotStridePk = kLLPackCapacity) // per-rank slot capacity in packets
+{
+    constexpr int pack_size = 16 / sizeof(T); // elements per 8-byte payload
+    using P = typename opus::vector_t<T, pack_size>;
+    using A = typename opus::vector_t<opus::fp32_t, pack_size>;
+    const size_t slot = slotStridePk;
+
+    __shared__ uint32_t s_flag;
+    __shared__ T smem[64 * 8 * 7];
+    if(threadIdx.x == 0)
+    {
+        uint32_t f = block_flags[blockIdx.x] + 1u;
+        if((f & 0xffffu) == 0u)
+            f = 1u; // flag is never 0 (0 == cleared scratch)
+        s_flag = f;
+    }
+    __syncthreads();
+    const uint32_t flag = s_flag;
+    const size_t bank_offset = (size_t)(flag & 1u) * (size_t)ngpus * slot;
+
+    constexpr int wave_size = 64;
+    constexpr int wave_per_block = 7;
+    int wave_id = threadIdx.x / wave_size;
+    int total_block_num = m * 2;
+    const size_t gwid   = (size_t)blockIdx.x * wave_per_block + wave_id;
+    const size_t stride = (size_t)gridDim.x * wave_per_block;
+
+    const P* in = reinterpret_cast<const P*>(input);
+
+    // Phase 1: publish my payload into every peer's slot[rank].
+    for(size_t bid = blockIdx.x; bid < total_block_num; bid += gridDim.x)
+    {
+      if (wave_id < 7)
+      {
+        *(reinterpret_cast<P*>(&smem[0]) + threadIdx.x) = in[bid * 64 * 7 + threadIdx.x];
+      }
+      __syncthreads();
+      P msg_pack;
+#pragma unroll
+      for (int i = 0; i < pack_size - 1; ++i)
+      {
+        msg_pack[i] = smem[threadIdx.x * 7 + i];
+      }
+      msg_pack[pack_size - 1] = __builtin_bit_cast(T, static_cast<uint16_t>(flag));
+#pragma unroll
+      for (int r = 1; r < ngpus; ++r)
+      {
+        int peer = (rank + r) % ngpus;
+        P* dst  = reinterpret_cast<P*>(peer_scratch[peer]) + bank_offset + (size_t)rank * slot;
+        remote_store_b128<T>(reinterpret_cast<uint32_t*>(&dst[bid * blockDim.x + threadIdx.x]), msg_pack);
+      }
+      __syncthreads();
+    }
+
+    // Phase 2: poll my slots for the other ranks, reduce with my own data.
+    P* myBase = reinterpret_cast<P*>(peer_scratch[rank]) + bank_offset;
+    for (int bid = blockIdx.x; bid < total_block_num; bid += gridDim.x)
+    {
+      if (wave_id < 7)
+      {
+        *(reinterpret_cast<P*>(&smem[0]) + threadIdx.x) = in[bid * 64 * 7 + threadIdx.x];
+      }
+      __syncthreads();
+      A add_rslt_f32;
+#pragma unroll
+      for (int i = 0; i < pack_size - 1; ++i)
+      {
+        add_rslt_f32[i] = upcast_s(smem[threadIdx.x * 7 + i]);
+      }
+#pragma unroll
+      for (int r = 1; r < ngpus; ++r)
+      {
+        int peer = (rank + r) % ngpus;
+        volatile P* src = myBase + peer * slot;
+        // Poll with ll_load_b128 (raw b128 -> 4 uint32 words). The message is 8
+        // T lanes: word j holds lanes (2j, 2j+1); lane 7 (== flag) is the high
+        // 16 bits of word 3. Reading into named uint32 scalars forces a fresh
+        // re-read each spin iteration (a vector_t load in the condition gets
+        // hoisted and never observes the peer's flag write).
+        uint32_t w0, w1, w2, w3;
+        const uint32_t* srcw = reinterpret_cast<const uint32_t*>(
+            const_cast<P*>(&src[blockDim.x * bid + threadIdx.x]));
+        do
+        {
+          ll_load_b128(srcw, w0, w1, w2, w3);
+        } while(((w3 >> 16) & 0xffffu) != (static_cast<uint32_t>(flag) & 0xffffu));
+
+        const uint16_t lanes[7] = {
+            (uint16_t)(w0 & 0xffffu), (uint16_t)(w0 >> 16),
+            (uint16_t)(w1 & 0xffffu), (uint16_t)(w1 >> 16),
+            (uint16_t)(w2 & 0xffffu), (uint16_t)(w2 >> 16),
+            (uint16_t)(w3 & 0xffffu)};
+#pragma unroll
+        for (int i = 0; i < pack_size - 1; ++i)
+        {
+          add_rslt_f32[i] += upcast_s(__builtin_bit_cast(T, lanes[i]));
+        }
+      }
+      __syncthreads();
+#pragma unroll
+      for (int i = 0; i < pack_size - 1; ++i)
+      {
+        smem[7 * threadIdx.x + i] = downcast_s<T>(add_rslt_f32[i]);
+      }
+      __syncthreads();
+      if (wave_id < 7)
+      {
+        *(reinterpret_cast<P*>(output) + bid * 64 * 7 + threadIdx.x) = *(reinterpret_cast<P*>(&smem[0]) + threadIdx.x);
+      }
+      __syncthreads();
+    }
+    if(threadIdx.x == 0)
+        block_flags[blockIdx.x] = flag;
+}
+
 // ---------------------------------------------------------------------------
 // LL128 16-lane-pair small-message all-reduce — gfx9 port of
 // ar_ll128v_16lane_pair (gfx1250). Independent interface / scratch / epoch.
@@ -634,6 +794,277 @@ DINLINE void ll128EpochEnd(uint32_t* __restrict__ epochDev,
         for(int e = flatBlockId; e < epochLen; e += total)
             epochDev[e] = flag;
     }
+}
+template <typename T>
+__device__ void ll128_store_b128(opus::vector_t<T, 16 / sizeof(T)> data, uint32_t* dst)
+{
+  union
+  {
+    llx_v4u v;
+    opus::vector_t<T, 16 / sizeof(T)> vec;
+  } u;
+  u.vec = data;
+  __builtin_nontemporal_store(u.v, reinterpret_cast<llx_v4u*>(dst));
+  asm volatile("" ::: "memory");
+}
+
+template <typename T>
+__device__ void ll128_load_b128(opus::vector_t<T, 16 / sizeof(T)>& data, uint32_t* src)
+{
+  asm volatile("" ::: "memory");
+  union
+  {
+    llx_v4u v;
+    opus::vector_t<T, 16 / sizeof(T)> vec;
+  } u;
+  u.v = __builtin_nontemporal_load(reinterpret_cast<llx_v4u*>(const_cast<uint32_t*>(src)));
+  data = u.vec;
+}
+
+DINLINE void ll128_check_flag(uint32_t& flag0, uint32_t& flag1, uint32_t* src)
+{
+  asm volatile("" ::: "memory");
+  union
+  {
+    llx_v4u v;
+    uint32_t w[4];
+  } u;
+  u.v = __builtin_nontemporal_load(reinterpret_cast<llx_v4u*>(const_cast<uint32_t*>(src)));
+  flag0 = u.w[2];
+  flag1 = u.w[3];
+}
+
+template <typename T>
+__device__ void loadDataFromHBMToReg(
+    int group_index, int lane_index, int total_group, int last_group_pack_num, uint32_t flag,
+    const T* hbm_buffer, opus::vector_t<T, 16 / sizeof(T)> (&dst_reg)[2]
+)
+{
+  using P = opus::vector_t<T, 16 / sizeof(T)>;
+  constexpr int pack_per_group = 15;
+  if (group_index != total_group - 1)
+  {
+    dst_reg[0] = *(reinterpret_cast<const P*>(hbm_buffer) + group_index * pack_per_group + lane_index);
+    if (lane_index < 7)
+    {
+      dst_reg[1] = *(reinterpret_cast<const P*>(hbm_buffer) + group_index * pack_per_group + lane_index + 8);
+    }
+    else
+    {
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+      {
+        *(reinterpret_cast<uint32_t*>(&dst_reg[1]) + i) = flag;
+      }
+    }
+  }
+  else // last group
+  {
+    if (lane_index < last_group_pack_num)
+    {
+      dst_reg[0] = *(reinterpret_cast<const P*>(hbm_buffer) + group_index * pack_per_group + lane_index);
+    }
+    else
+    {
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+      {
+        *(reinterpret_cast<uint32_t*>(&dst_reg[0]) + i) = 0;
+      }
+    }
+
+    if (lane_index < last_group_pack_num - 8)
+    {
+      dst_reg[1] = *(reinterpret_cast<const P*>(hbm_buffer) + group_index * pack_per_group + 8 + lane_index);
+    }
+    else if (lane_index == 7)
+    {
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+      {
+        *(reinterpret_cast<uint32_t*>(&dst_reg[1]) + i) = flag;
+      }
+    }
+    else
+    {
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+      {
+        *(reinterpret_cast<uint32_t*>(&dst_reg[1]) + i) = 0;
+      }
+    }
+  }
+
+  if (lane_index == 7)
+  {
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+    {
+      dst_reg[1][i] = dst_reg[0][4 + i];
+      dst_reg[0][4 + i] = dst_reg[1][4 + i];
+    }
+  }
+}
+
+#define LL128_MAX_BLOCK_NUM 192
+
+// now this poc kernel only for 2B dtype and 4 rank case
+template <typename T, int ngpus, int block_size>
+__global__ void __launch_bounds__(block_size) ar_ll128_unroll2(
+    const T* __restrict__ input, T* __restrict__ output,
+    T* const* __restrict__ peer_scratch, uint32_t* __restrict__ graph_safe_flag,
+    int self_rank, int size
+)
+{
+  constexpr int pack_size = 16 / sizeof(T);
+  using P = opus::vector_t<T, pack_size>;
+  using A = opus::vector_t<opus::fp32_t, pack_size>;
+
+  constexpr int group_per_block = block_size / 8;
+  constexpr int pack_per_group = 15;
+  constexpr int bytes_per_group = 240;
+  constexpr int bytes_per_block = 248 * group_per_block;
+  int total_bytes = size * sizeof(T);
+  int total_pack = total_bytes / 16;
+  int total_group = (total_bytes + bytes_per_group - 1) / bytes_per_group;
+  int lane_id = threadIdx.x % 8;
+  int group_id = threadIdx.x / 8;
+  int g_index = blockIdx.x * group_per_block + group_id;
+  int stride = gridDim.x * group_per_block;
+  int last_group_pack_num = total_pack % 15 == 0 ? 15 : total_pack % 15;
+
+  __shared__ uint32_t s_flag;
+  const uint32_t flag = ll128EpochBegin(graph_safe_flag, blockIdx.x, s_flag);
+  int bank_offset = (flag & 1u) * ngpus * (total_group * 128 * 2 / 4);
+
+  for (int idx = g_index; idx < total_group; idx += stride)
+  {
+    P inp_reg[2];
+    loadDataFromHBMToReg<T>(idx, lane_id, total_group, last_group_pack_num, flag, input, inp_reg);
+#pragma unroll
+    for (int i = 1; i < ngpus; ++i)
+    {
+      int peer = (self_rank + i) % ngpus;
+      uint32_t* scratch_dst = reinterpret_cast<uint32_t*>(peer_scratch[peer])
+                              + bank_offset
+                              + self_rank * (total_group * 128 * 2 / 4)
+                              + idx * 8 * 2 * 4 + lane_id * 4;
+      ll128_store_b128<T>(inp_reg[0], scratch_dst);
+      ll128_store_b128<T>(inp_reg[1], scratch_dst + 8 * 4);
+    }
+  }
+
+  uint32_t* self_scratch = reinterpret_cast<uint32_t*>(peer_scratch[self_rank]) + bank_offset;
+  for (int idx = g_index; idx < total_group; idx += stride)
+  {
+    P inp_reg[2];
+    loadDataFromHBMToReg<T>(idx, lane_id, total_group, last_group_pack_num, flag, input, inp_reg);
+    A reduce_rslt_f32[2];
+#pragma unroll
+    for (int i = 0; i < pack_size; ++i)
+    {
+      reduce_rslt_f32[0][i] = upcast_s(inp_reg[0][i]);
+      reduce_rslt_f32[1][i] = upcast_s(inp_reg[1][i]);
+    }
+    uint32_t* scratch_base[ngpus - 1];
+    uint32_t* scratch_flag_addr[2][ngpus - 1];
+#pragma unroll
+    for (int i = 1; i < ngpus; ++i)
+    {
+      scratch_base[i - 1] = self_scratch + ((self_rank + i) % ngpus) * (total_group * 128 * 2 / 4) + idx * 8 * 2 * 4;
+      scratch_flag_addr[0][i - 1] = scratch_base[i - 1] + 7 * 4;
+      scratch_flag_addr[1][i - 1] = scratch_flag_addr[0][i - 1] + 8 * 4;
+    }
+    uint32_t s_f[2][2 * (ngpus - 1)];
+    bool still_loop;
+    // bool still_loop = false;
+    do
+    {
+      still_loop = false;
+#pragma unroll
+      for (int i = 0; i < ngpus - 1; ++i)
+      {
+        ll128_check_flag(s_f[0][2 * i], s_f[0][2 * i + 1], scratch_flag_addr[0][i]);
+        /*
+        if (s_f[0][2 * i] != flag || s_f[0][2 * i + 1] != flag)
+        {
+          still_loop = true;
+          break;
+        }
+        */
+        still_loop = still_loop || s_f[0][2 * i] != flag || s_f[0][2 * i + 1] != flag;
+      }
+    } while (still_loop);
+    P reduce_elem[ngpus - 1];
+#pragma unroll
+    for (int i = 0; i < ngpus - 1; ++i)
+    {
+      ll128_load_b128<T>(reduce_elem[i], scratch_base[i] + lane_id * 4);
+#pragma unroll
+      for (int j = 0; j < pack_size; ++j)
+      {
+        reduce_rslt_f32[0][j] += upcast_s(reduce_elem[i][j]);
+      }
+    }
+
+    do
+    {
+      still_loop = false;
+#pragma unroll
+      for (int i = 0; i < ngpus - 1; ++i)
+      {
+        ll128_check_flag(s_f[1][2 * i], s_f[1][2 * i + 1], scratch_flag_addr[1][i]);
+        /*
+        if (s_f[1][2 * i] != flag || s_f[1][2 * i + 1] != flag)
+        {
+          still_loop = true;
+          break;
+        }
+        */
+        still_loop = still_loop || s_f[1][2 * i] != flag || s_f[1][2 * i + 1] != flag;
+      }
+    } while (still_loop);
+#pragma unroll
+    for (int i = 0; i < ngpus - 1; ++i)
+    {
+      ll128_load_b128<T>(reduce_elem[i], scratch_base[i] + lane_id * 4 + 8 * 4);
+#pragma unroll
+      for (int j = 0; j < pack_size; ++j)
+      {
+        reduce_rslt_f32[1][j] += upcast_s(reduce_elem[i][j]);
+      }
+    }
+
+    // write output
+    P reduce_rslt[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+    {
+#pragma unroll
+      for (int j = 0; j < pack_size; ++j)
+      {
+        reduce_rslt[i][j] = downcast_s<T>(reduce_rslt_f32[i][j]);
+      }
+    }
+    if (lane_id == 7)
+    {
+#pragma unroll
+      for (int i = 0; i < pack_size / 2; ++i)
+      {
+        reduce_rslt[0][pack_size / 2 + i] = reduce_rslt[1][i];
+      }
+    }
+    bool is_last_group = (idx == total_group - 1);
+    if (!is_last_group || lane_id < last_group_pack_num)
+    {
+      *(reinterpret_cast<P*>(output) + idx * pack_per_group + lane_id) = reduce_rslt[0];
+    }
+    if (lane_id != 7 && (!is_last_group || lane_id + 8 < last_group_pack_num))
+    {
+      *(reinterpret_cast<P*>(output) + idx * pack_per_group + lane_id + 8) = reduce_rslt[1];
+    }
+  }
+  ll128EpochEnd(graph_safe_flag, blockIdx.x, gridDim.x, LL128_MAX_BLOCK_NUM, flag);
 }
 
 // LL128 16-lane-pair flat all-reduce kernel. 16-lane groups over 128B lines,
@@ -4403,6 +4834,12 @@ class CustomAllreduce
     void**    d_ll128_peers_     = nullptr; // device table of per-rank scratch bases
     uint32_t* d_ll128_epoch_dev_ = nullptr; // per-block epoch array[kLL128MaxBlocks]
 
+    // ll128_unroll2 POC: dedicated epoch array. This kernel resets the epoch
+    // array up to LL128_MAX_BLOCK_NUM (192) internally, so it needs its own
+    // 192-entry buffer (d_ll128_epoch_dev_ is only kLL128MaxBlocks entries). It
+    // reuses d_ll128_peers_ / d_ll128_scratch_ for the payload scratch.
+    uint32_t* d_ll128_unroll2_epoch_ = nullptr;
+
     template <typename T>
     T* local_tmp_reduced_ptr() const
     {
@@ -4570,6 +5007,15 @@ class CustomAllreduce
                                            hipDeviceMallocUncached));
             HIP_CALL(hipMemset(d_ll128_epoch_dev_, 0,
                                sizeof(uint32_t) * kLL128MaxBlocks));
+
+            // ll128_unroll2 POC dedicated epoch array (192 entries). Allocated
+            // here (init time, not during graph capture) alongside the shared
+            // epoch buffer; the kernel resets it up to LL128_MAX_BLOCK_NUM.
+            HIP_CALL(hipExtMallocWithFlags((void**)&d_ll128_unroll2_epoch_,
+                                           sizeof(uint32_t) * LL128_MAX_BLOCK_NUM,
+                                           hipDeviceMallocUncached));
+            HIP_CALL(hipMemset(d_ll128_unroll2_epoch_, 0,
+                               sizeof(uint32_t) * LL128_MAX_BLOCK_NUM));
         }
         return d_ll128_scratch_;
     }
@@ -5283,6 +5729,57 @@ class CustomAllreduce
 #undef LAUNCH_LL_POC
     }
 
+    // LL (m, 7168) smem-repacked all-reduce variant (ar_ll_gfx9_variation).
+    // bf16/half only, blockDim fixed at 512. Reuses the LL POC scratch/peers
+    // and per-block epoch. Each 16B message carries 7 payload + 1 flag element.
+    template <typename T>
+    void allreduce_ll_m7168(hipStream_t stream, const T* input, T* output,
+                            int numel, int threads_per_block = 512)
+    {
+        static_assert(sizeof(T) == 2,
+                      "allreduce_ll_m7168: ar_ll_gfx9_variation is bf16/half only");
+        if(!d_ll_poc_peers_)
+            throw std::runtime_error(
+                "allreduce_ll_m7168: LL POC peer table not initialised. "
+                "Call alloc_ll_poc_scratch + init_ll_poc_peers_ipc before use.");
+        if(threads_per_block != 512)
+            throw std::invalid_argument(
+                "allreduce_ll_m7168: threads_per_block must be 512");
+        if(numel % 7168 != 0)
+            throw std::runtime_error(
+                "allreduce_ll_m7168: numel must be a multiple of 7168");
+
+        const int    m       = numel / 7168;
+        const size_t slotCap = llPocSlotCapPk();
+        // Per-rank message count = total_block_num * blockDim = 2*m * 512.
+        if((size_t)1024 * (size_t)m > slotCap)
+            throw std::runtime_error(
+                "allreduce_ll_m7168: message count exceeds scratch slot capacity");
+
+        int blocks = std::min<int>(kMaxBlocks, 2 * m);
+        if(blocks < 1)
+            blocks = 1;
+
+        T* const* peers = reinterpret_cast<T* const*>(d_ll_poc_peers_);
+
+#define LAUNCH_M7168(NGPUS)                                                    \
+    ar_ll_gfx9_variation<T, NGPUS><<<blocks, 512, 0, stream>>>(                \
+        input, peers, output, m, rank_, d_ll_poc_block_flags_, slotCap)
+
+        switch(world_size_)
+        {
+        case 2: LAUNCH_M7168(2); break;
+        case 4: LAUNCH_M7168(4); break;
+        case 8: LAUNCH_M7168(8); break;
+        default:
+            throw std::runtime_error(
+                "allreduce_ll_m7168 only supports world_size in (2,4,8). Actual = " +
+                std::to_string(world_size_));
+        }
+
+#undef LAUNCH_M7168
+    }
+
     // LL128 16lane-pair 1-shot all-reduce (flag-in-data, no grid barrier).
     // gfx9 port of allreduce_ll128v_16lane_pair.
     template <typename T>
@@ -5427,6 +5924,76 @@ class CustomAllreduce
 
 #undef DISPATCH_LL128_16LP_SPLIT_BS
 #undef LAUNCH_LL128_16LP_SPLIT
+    }
+
+    // LL128 unroll2 POC (ar_ll128_unroll2): 8-lane groups, 15-pack lines,
+    // flag-in-data. Reuses the LL128 peer scratch (d_ll128_peers_) but keeps its
+    // own 192-entry epoch array, since the kernel resets the epoch up to
+    // LL128_MAX_BLOCK_NUM internally. 2-byte dtype only (fp16 / bf16).
+    template <typename T>
+    void allreduce_ll128_unroll2(hipStream_t stream, const T* input, T* output,
+                                 int numel, int threads_per_block = 512)
+    {
+        static_assert(sizeof(T) == 2,
+                      "allreduce_ll128_unroll2 only supports 2-byte dtypes");
+        if(!d_ll128_peers_)
+            throw std::runtime_error(
+                "allreduce_ll128_unroll2: LL128 peer table not initialised. Call "
+                "alloc_ll128_scratch + init_ll128_peers_ipc before use.");
+
+        const size_t bytes = (size_t)numel * sizeof(T);
+        if(bytes % 16 != 0)
+            throw std::runtime_error(
+                "allreduce_ll128_unroll2: byte count must be a multiple of 16");
+        if(bytes > ll128ScratchCapBytes())
+            throw std::runtime_error(
+                "allreduce_ll128_unroll2: message " + std::to_string(bytes) +
+                "B exceeds scratch cap " + std::to_string(ll128ScratchCapBytes()) +
+                "B (set AITER_LL128_SCRATCH_CAP_MB to increase)");
+
+        // d_ll128_unroll2_epoch_ is allocated in alloc_ll128_scratch_ (init
+        // time), so it is safe to reference here during CUDA graph capture.
+        constexpr int bytesPerGroup = 240; // 15 packs * 16B
+        const int totalGroup = (int)((bytes + bytesPerGroup - 1) / bytesPerGroup);
+
+        T* const* peers = reinterpret_cast<T* const*>(d_ll128_peers_);
+
+#define LAUNCH_LL128_UNROLL2(NGPUS, BS)                                          \
+    do {                                                                        \
+        constexpr int groupsPerBlock = (BS) / 8;                                \
+        int blocks = std::min<int>(                                             \
+            LL128_MAX_BLOCK_NUM,                                                 \
+            (totalGroup + groupsPerBlock - 1) / groupsPerBlock);                \
+        if(blocks < 1)                                                          \
+            blocks = 1;                                                         \
+        ar_ll128_unroll2<T, NGPUS, BS><<<blocks, (BS), 0, stream>>>(            \
+            input, output, peers, d_ll128_unroll2_epoch_, rank_, numel);        \
+    } while(0)
+
+#define DISPATCH_LL128_UNROLL2_BS(NGPUS)                                        \
+    switch(threads_per_block) {                                                 \
+    case 256:  LAUNCH_LL128_UNROLL2(NGPUS, 256);  break;                        \
+    case 512:  LAUNCH_LL128_UNROLL2(NGPUS, 512);  break;                        \
+    case 1024: LAUNCH_LL128_UNROLL2(NGPUS, 1024); break;                        \
+    default:                                                                    \
+        throw std::invalid_argument(                                            \
+            "allreduce_ll128_unroll2: threads_per_block must be 256, 512 or 1024"); \
+    }
+
+        switch(world_size_)
+        {
+        case 2: DISPATCH_LL128_UNROLL2_BS(2); break;
+        case 4: DISPATCH_LL128_UNROLL2_BS(4); break;
+        case 8: DISPATCH_LL128_UNROLL2_BS(8); break;
+        default:
+            throw std::runtime_error(
+                "allreduce_ll128_unroll2 only supports world_size in (2,4,8). "
+                "Actual = " +
+                std::to_string(world_size_));
+        }
+
+#undef DISPATCH_LL128_UNROLL2_BS
+#undef LAUNCH_LL128_UNROLL2
     }
 
 // reduce_scatter dispatch. Python wrapper is responsible for:
@@ -6433,6 +7000,8 @@ void dispatchAllReduceMhcPostSplit(hipStream_t stream,
         (void)hipFree(d_ll128_peers_);
     if(d_ll128_epoch_dev_)
         (void)hipFree(d_ll128_epoch_dev_);
+    if(d_ll128_unroll2_epoch_)
+        (void)hipFree(d_ll128_unroll2_epoch_);
 }
 };
 /**

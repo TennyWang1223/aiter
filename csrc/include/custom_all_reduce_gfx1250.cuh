@@ -263,14 +263,14 @@ __global__ void __launch_bounds__(BLOCK_SIZE) ar_ll_gfx1250(
     T* const* __restrict__ peer_scratch, // ngpus scratch bases (device table)
     T* __restrict__ recvbuff,
     const T* __restrict__ sendbuff,
-    size_t nPk,          // number of 8-byte packets = bytes / 8
+    size_t size,          // number of 8-byte packets = bytes / 8
     int rank,
     uint32_t* __restrict__ block_flags, // device array[gridDim.x], persisted
     size_t slotStridePk = kLLPackCapacity) // per-rank slot capacity in packets
 {
-    constexpr int LP = 8 / sizeof(T); // elements per 8-byte payload
-    using PL         = typename opus::vector_t<T, LP>;
-    using AL         = typename opus::vector_t<opus::fp32_t, LP>;
+    constexpr int pack_size = 8 / sizeof(T); // elements per 8-byte payload
+    using pack = typename opus::vector_t<T, pack_size>;
+    using pack_f32 = typename opus::vector_t<opus::fp32_t, pack_size>;
     const size_t slot = slotStridePk;
 
     __shared__ uint32_t s_flag;
@@ -285,61 +285,61 @@ __global__ void __launch_bounds__(BLOCK_SIZE) ar_ll_gfx1250(
     const uint32_t flag        = s_flag;
     const size_t   bankOffPkts = (size_t)(flag & 1u) * (size_t)ngpus * slot;
 
-    const size_t gtid   = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t stride = (size_t)gridDim.x * blockDim.x;
 
-    const uint32_t* in = reinterpret_cast<const uint32_t*>(sendbuff);
+    const uint32_t* input_f32_ptr = reinterpret_cast<const uint32_t*>(sendbuff);
 
     // Phase 1: publish my payload into every peer's slot[rank].
-    for(size_t pk = gtid; pk < nPk; pk += stride)
+    for(size_t idx = index; idx < size; idx += stride)
     {
-        const uint32_t d0 = in[2 * pk];
-        const uint32_t d1 = in[2 * pk + 1];
+        const uint32_t data0 = input_f32_ptr[2 * idx];
+        const uint32_t data1 = input_f32_ptr[2 * idx + 1];
 #pragma unroll
         for(int r = 1; r < ngpus; ++r)
         {
             int          peer = (rank + r) % ngpus;
             LLPackedMsg* dst  = reinterpret_cast<LLPackedMsg*>(peer_scratch[peer]) +
                                bankOffPkts + (size_t)rank * slot;
-            ll_store_b128(reinterpret_cast<uint32_t*>(&dst[pk]), d0, flag, d1, flag);
+            ll_store_b128(reinterpret_cast<uint32_t*>(&dst[idx]), data0, flag, data1, flag);
         }
     }
 
     // Phase 2: poll my slots for the other ranks, reduce with my own data.
     LLPackedMsg* myBase =
         reinterpret_cast<LLPackedMsg*>(peer_scratch[rank]) + bankOffPkts;
-    for(size_t pk = gtid; pk < nPk; pk += stride)
+    for(size_t idx = index; idx < size; idx += stride)
     {
-        PL selfv = *reinterpret_cast<const PL*>(&in[2 * pk]);
-        AL acc;
+        pack selfv = *reinterpret_cast<const pack*>(&input_f32_ptr[2 * idx]);
+        pack_f32 acc;
 #pragma unroll
-        for(int j = 0; j < LP; ++j)
+        for(int j = 0; j < pack_size; ++j)
             acc[j] = upcast_s(selfv[j]);
 
         for(int r = 1; r < ngpus; ++r)
         {
             int                   peer = (rank + r) % ngpus;
             volatile LLPackedMsg* src  = myBase + (size_t)peer * slot;
-            uint32_t d0, f0, d1, f1;
+            uint32_t data0, f0, data1, f1;
             do
             {
                 ll_load_b128(
-                    reinterpret_cast<const uint32_t*>(const_cast<LLPackedMsg*>(&src[pk])),
-                    d0, f0, d1, f1);
+                    reinterpret_cast<const uint32_t*>(const_cast<LLPackedMsg*>(&src[idx])),
+                    data0, f0, data1, f1);
             } while(f0 != flag || f1 != flag);
 
-            const uint32_t w[2] = {d0, d1};
-            PL             pv   = *reinterpret_cast<const PL*>(w);
+            const uint32_t w[2] = {data0, data1};
+            pack             pv   = *reinterpret_cast<const pack*>(w);
 #pragma unroll
-            for(int j = 0; j < LP; ++j)
+            for(int j = 0; j < pack_size; ++j)
                 acc[j] += upcast_s(pv[j]);
         }
 
-        PL ov;
+        pack ov;
 #pragma unroll
-        for(int j = 0; j < LP; ++j)
+        for(int j = 0; j < pack_size; ++j)
             ov[j] = downcast_s<T>(acc[j]);
-        reinterpret_cast<PL*>(recvbuff)[pk] = ov;
+        reinterpret_cast<pack*>(recvbuff)[idx] = ov;
     }
 
     if(threadIdx.x == 0)

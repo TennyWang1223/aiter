@@ -1305,6 +1305,26 @@ class CustomAllreduce:
         ops.all_reduce_ll128_16lane_split(self._ptr, inp, out, threads_per_block)
         return out
 
+    def all_reduce_ll128_unroll2(
+        self,
+        inp: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        threads_per_block: int = 512,
+    ):
+        """Out-of-place LL128 unroll2 POC all reduce (gfx9 only, 2-byte dtype).
+
+        8-lane groups over 15-pack lines, flag-in-data, two publish/reduce loops.
+        Reuses the LL128 scratch/peers (initialised at construction via
+        _init_ll128_ipc_gfx9); inp is only accessed locally, so it needs no IPC
+        registration.
+        """
+        if out is None:
+            out = torch.empty_like(inp)
+        assert is_weak_contiguous(out), "output tensor is not weak-contiguous"
+        ops.all_reduce_ll128_unroll2(self._ptr, inp, out, threads_per_block)
+        return out
+
     def custom_all_reduce(
         self, input: torch.Tensor, use_new: bool = True, open_fp8_quant: bool = False
     ) -> torch.Tensor | None:
