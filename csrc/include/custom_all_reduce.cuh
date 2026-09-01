@@ -992,7 +992,12 @@ __global__ void __launch_bounds__(block_size) ar_ll128_unroll2(
           break;
         }
         */
-        still_loop = still_loop || s_f[0][2 * i] != flag || s_f[0][2 * i + 1] != flag;
+      }
+#pragma unroll
+      for (int i = 0; i < ngpus - 1; ++i)
+      {
+        still_loop = still_loop || s_f[1][2 * i] != flag;
+        still_loop = still_loop || s_f[1][2 * i + 1] != flag;
       }
     } while (still_loop);
     P reduce_elem[ngpus - 1];
@@ -1021,7 +1026,12 @@ __global__ void __launch_bounds__(block_size) ar_ll128_unroll2(
           break;
         }
         */
-        still_loop = still_loop || s_f[1][2 * i] != flag || s_f[1][2 * i + 1] != flag;
+      }
+#pragma unroll
+      for (int i = 0; i < ngpus - 1; ++i)
+      {
+        still_loop = still_loop || s_f[1][2 * i] != flag;
+        still_loop = still_loop || s_f[1][2 * i + 1] != flag;
       }
     } while (still_loop);
 #pragma unroll

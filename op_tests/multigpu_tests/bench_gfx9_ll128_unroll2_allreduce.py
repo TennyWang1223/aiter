@@ -36,35 +36,13 @@ set_start_method("spawn", force=True)
 
 _INIT_TIMEOUT_SEC = 180
 
-_K = 1024
-_M = 1024 * 1024
-ELEM_NUMS = [
-    1 * _K,
-    2 * _K,
-    4 * _K,
-    8 * _K,
-    16 * _K,
-    32 * _K,
-    64 * _K,
-    128 * _K,
-    256 * _K,
-    512 * _K,
-    1 * _M,
-    2 * _M,
-    4 * _M,
-    8 * _M,
-    16 * _M,
-    32 * _M,
-    64 * _M,
+# Benchmarked shapes (rows, cols): three small single-row cases, then a
+# 1..4096 row sweep at hidden dims 7168 and 8192.
+_ROWS = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
+_N_COLS = [7168, 8192]
+SHAPES = [(1, 1024), (1, 2048), (1, 4096)] + [
+    (m, n) for m in _ROWS for n in _N_COLS
 ]
-_N_COL = 8192
-
-
-def elem_num_to_shape(elem_num: int) -> tuple:
-    if elem_num < 8 * _K:
-        return (1, elem_num)
-    assert elem_num % _N_COL == 0, f"elem_num {elem_num} not divisible by {_N_COL}"
-    return (elem_num // _N_COL, _N_COL)
 
 
 def _worker(
@@ -240,8 +218,7 @@ if __name__ == "__main__":
 
     rows = []
     for with_graph in graph_flags:
-        for elem_num in ELEM_NUMS:
-            shape = elem_num_to_shape(elem_num)
+        for shape in SHAPES:
             ret = bench_one(
                 args.tp_size,
                 shape,
