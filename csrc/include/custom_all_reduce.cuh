@@ -532,6 +532,45 @@ __global__ void __launch_bounds__(BLOCK_SIZE) ar_ll_gfx9(
         for(int j = 0; j < LP; ++j)
             acc[j] = upcast_s(selfv[j]);
 
+        uint32_t load_reg[ngpus - 1][4];
+        volatile LLPackedMsg* src[ngpus - 1];
+#pragma unroll
+        for (int i = 1; i < ngpus; ++i)
+        {
+          int peer = (rank + i) % ngpus;
+          src[i - 1] = myBase + (size_t)peer * slot;
+        }
+        bool still_loop;
+        do
+        {
+          still_loop = false;
+#pragma unroll
+          for (int i = 0; i < ngpus - 1; ++i)
+          {
+            ll_load_b128(
+                reinterpret_cast<const uint32_t*>(const_cast<LLPackedMsg*>(&src[i][pk])),
+                load_reg[i][0], load_reg[i][1], load_reg[i][2], load_reg[i][3]
+            );
+          }
+#pragma unroll
+          for (int i = 0; i < ngpus - 1; ++i)
+          {
+            still_loop = still_loop || load_reg[i][1] != flag;
+            still_loop = still_loop || load_reg[i][3] != flag;
+          }
+        } while (still_loop);
+#pragma unroll
+        for (int i = 0; i < ngpus - 1; ++i)
+        {
+          const uint32_t w[2] = {load_reg[i][0], load_reg[i][2]};
+          PL pv = *reinterpret_cast<const PL*>(w);
+#pragma unroll
+          for (int j = 0; j < LP; ++j)
+          {
+            acc[j] += upcast_s(pv[j]);
+          }
+        }
+        /*
         for(int r = 1; r < ngpus; ++r)
         {
             int                   peer = (rank + r) % ngpus;
@@ -550,6 +589,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) ar_ll_gfx9(
             for(int j = 0; j < LP; ++j)
                 acc[j] += upcast_s(pv[j]);
         }
+        */
 
         PL ov;
 #pragma unroll
@@ -992,12 +1032,13 @@ __global__ void __launch_bounds__(block_size) ar_ll128_unroll2(
           break;
         }
         */
+        // still_loop = still_loop || s_f[0][2 * i] != flag || s_f[0][2 * i + 1] != flag;
       }
 #pragma unroll
       for (int i = 0; i < ngpus - 1; ++i)
       {
-        still_loop = still_loop || s_f[1][2 * i] != flag;
-        still_loop = still_loop || s_f[1][2 * i + 1] != flag;
+        still_loop = still_loop || s_f[0][2 * i] != flag;
+        still_loop = still_loop || s_f[0][2 * i + 1] != flag;
       }
     } while (still_loop);
     P reduce_elem[ngpus - 1];
@@ -1026,6 +1067,7 @@ __global__ void __launch_bounds__(block_size) ar_ll128_unroll2(
           break;
         }
         */
+        // still_loop = still_loop || s_f[1][2 * i] != flag || s_f[1][2 * i + 1] != flag;
       }
 #pragma unroll
       for (int i = 0; i < ngpus - 1; ++i)
