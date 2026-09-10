@@ -2,11 +2,12 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 #
 # Perf benchmark for gfx1250 (MI450) LL128 unroll2 1-shot allreduce.
-# 8-lane group, 16B per lane, 2 packets per lane, flag-in-data. POC: 4 ranks,
+# 8-lane group, 16B per lane, 2 packets per lane, flag-in-data. POC: 2/4 ranks,
 # 2-byte dtypes (bf16/fp16) only.
 #
 # Usage:
 #   python bench_gfx1250_ll128_unroll2_allreduce.py                 # tp=4, both modes
+#   python bench_gfx1250_ll128_unroll2_allreduce.py -t 2            # tp=2
 #   python bench_gfx1250_ll128_unroll2_allreduce.py -m graph        # graph only
 #   python bench_gfx1250_ll128_unroll2_allreduce.py --dtype fp16    # fp16
 #   python bench_gfx1250_ll128_unroll2_allreduce.py -o results.csv  # csv out
@@ -41,37 +42,37 @@ _VARIANT_OPS = {
     "ll128_unroll2": "all_reduce_ll128_unroll2_gfx1250",
 }
 
-_K = 1024
-_M = 1024 * 1024
-ELEM_NUMS = [
-    1 * _K,
-    2 * _K,
-    4 * _K,
-    8 * _K,
-    16 * _K,
-    32 * _K,
-    64 * _K,
-    128 * _K,
-    256 * _K,
-    512 * _K,
-    1 * _M,
-    2 * _M,
-    4 * _M,
-    8 * _M,
-    16 * _M,
-    32 * _M,
-    64 * _M,   # 128 MiB bf16
-    128 * _M,  # 256 MiB bf16
-    256 * _M,  # 512 MiB bf16
+SHAPES = [
+    (1024,),
+    (2048,),
+    (4096,),
+    (7168,),
+    (8192,),
+    (2, 7168),
+    (2, 8192),
+    (4, 7168),
+    (4, 8192),
+    (8, 7168),
+    (8, 8192),
+    (16, 7168),
+    (16, 8192),
+    (32, 7168),
+    (32, 8192),
+    (64, 7168),
+    (64, 8192),
+    (128, 7168),
+    (128, 8192),
+    (256, 7168),
+    (256, 8192),
+    (512, 7168),
+    (512, 8192),
+    (1024, 7168),
+    (1024, 8192),
+    (2048, 7168),
+    (2048, 8192),
+    (4096, 7168),
+    (4096, 8192),
 ]
-_N_COL = 8192
-
-
-def elem_num_to_shape(elem_num: int) -> tuple:
-    if elem_num < 8 * _K:
-        return (1, elem_num)
-    assert elem_num % _N_COL == 0, f"elem_num {elem_num} not divisible by {_N_COL}"
-    return (elem_num // _N_COL, _N_COL)
 
 
 def _worker(
@@ -234,11 +235,11 @@ def bench_one(
 
 
 parser = argparse.ArgumentParser(
-    description="Perf benchmark for gfx1250 LL128 unroll2 1-shot allreduce (POC: 4 ranks, 2B)"
+    description="Perf benchmark for gfx1250 LL128 unroll2 1-shot allreduce (POC: 2/4 ranks, 2B)"
 )
 parser.add_argument(
-    "-t", "--tp-size", type=int, default=4, choices=[4],
-    help="POC kernel supports 4 ranks only",
+    "-t", "--tp-size", type=int, default=4, choices=[2, 4],
+    help="POC kernel supports 2 or 4 ranks",
 )
 parser.add_argument(
     "-m", "--mode", type=str, default="both",
@@ -278,8 +279,7 @@ if __name__ == "__main__":
     rows = []
     for bs in args.block_size:
         for with_graph in graph_flags:
-            for elem_num in ELEM_NUMS:
-                shape = elem_num_to_shape(elem_num)
+            for shape in SHAPES:
                 init_method = get_distributed_init_method(get_ip(), get_open_port())
                 ret = bench_one(
                     args.tp_size,

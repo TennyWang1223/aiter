@@ -49,37 +49,43 @@ _VARIANT_OPS = {
 _UNROLL_VARIANTS = {"16lane_pair_unroll", "16lane_pair_2shot_unroll", "cas_2shot"}
 _PULL_VARIANTS = {"cas_2shot"}
 
-_K = 1024
-_M = 1024 * 1024
-ELEM_NUMS = [
-    1 * _K,
-    2 * _K,
-    4 * _K,
-    8 * _K,
-    16 * _K,
-    32 * _K,
-    64 * _K,
-    128 * _K,
-    256 * _K,
-    512 * _K,
-    1 * _M,
-    2 * _M,
-    4 * _M,
-    8 * _M,
-    16 * _M,
-    32 * _M,
-    64 * _M,
-    128 * _M,
-    256 * _M,
+SHAPES = [
+    (1024,),
+    (2048,),
+    (4096,),
+    (7168,),
+    (8192,),
+    (2, 7168),
+    (2, 8192),
+    (4, 7168),
+    (4, 8192),
+    (8, 7168),
+    (8, 8192),
+    (16, 7168),
+    (16, 8192),
+    (32, 7168),
+    (32, 8192),
+    (64, 7168),
+    (64, 8192),
+    (128, 7168),
+    (128, 8192),
+    (256, 7168),
+    (256, 8192),
+    (512, 7168),
+    (512, 8192),
+    (1024, 7168),
+    (1024, 8192),
+    (2048, 7168),
+    (2048, 8192),
+    (4096, 7168),
+    (4096, 8192),
+    (8192, 7168),
+    (8192, 8192),
+    (16384, 7168),
+    (16384, 8192),
+    (32768, 7168),
+    (32768, 8192),
 ]
-_N_COL = 8192
-
-
-def elem_num_to_shape(elem_num: int) -> tuple:
-    if elem_num < 8 * _K:
-        return (1, elem_num)
-    assert elem_num % _N_COL == 0, f"elem_num {elem_num} not divisible by {_N_COL}"
-    return (elem_num // _N_COL, _N_COL)
 
 
 def _worker(
@@ -338,8 +344,7 @@ if __name__ == "__main__":
             uf_list = unroll_factors if variant in _UNROLL_VARIANTS else [0]
             for block_size in block_sizes:
                 for uf in uf_list:
-                    for elem_num in ELEM_NUMS:
-                        shape = elem_num_to_shape(elem_num)
+                    for shape in SHAPES:
                         init_method = get_distributed_init_method(get_ip(), get_open_port())
                         ret = bench_one(
                             args.tp_size,
